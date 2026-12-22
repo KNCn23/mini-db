@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Randomised tests. Usage: fuzz.py MINIDB {sqlite|corrupt} [ROUNDS] [SEED]
+"""Randomised tests. Usage: fuzz.py MINIDB {sqlite|corrupt|kill} [ROUNDS] [SEED]
 
 sqlite   runs random statements in mini-db and in SQLite and compares the results
 corrupt  damages database files; mini-db may report an error but must never crash
+kill     kills the process while it is writing; no statement may be lost halfway
 """
 import os
 import random
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 TEXTS = ["", "a", "ab", "b", "it's", "Zed", "çay", "x" * 40, "y" * 700]
 BOUNDARY = [0, 1, -1, 2**63 - 1, -(2**63)]
@@ -118,8 +120,42 @@ def corrupt_round(binary, r, tmp, clean):
     return res.returncode
 
 
+def kill_test(binary, r, tmp, rounds):
+    path = os.path.join(tmp, "kill.db")
+    script = os.path.join(tmp, "script.sql")
+    run(binary, path, "CREATE TABLE log (n INT, s TEXT);")
+
+    holder = subprocess.Popen([binary, path], stdin=subprocess.PIPE)
+    time.sleep(0.5)
+    second = run(binary, path, "SELECT COUNT(*) FROM log;")
+    holder.communicate(b"")
+    if second.returncode != 1 or b"in use" not in second.stderr:
+        sys.exit("a second process could open a database that is in use")
+
+    count = killed = recovered = 0
+    for _ in range(rounds):
+        with open(script, "w") as f:
+            for n in range(count, count + 9000, 3):
+                f.write("INSERT INTO log VALUES " + ", ".join(f"({n + i}, '{'x' * 200}')" for i in range(3)) + ";\n")
+        with open(script) as f:
+            p = subprocess.Popen([binary, path], stdin=f)
+            time.sleep(r.uniform(0.03, 0.4))
+            killed += p.poll() is None
+            p.kill()
+            p.wait()
+        res = run(binary, path, ".check\nSELECT n FROM log;\n")
+        got = res.stdout.decode().splitlines()[1:]
+        recovered += b"recovered" in res.stderr
+        if res.returncode or len(got) % 3 or len(got) < count or got != [str(n) for n in range(len(got))]:
+            sys.exit(f"DAMAGED after kill: {len(got)} rows, {res.stderr.decode()}")
+        count = len(got)
+    if not recovered:
+        sys.exit("the kill test never hit a database with a log; nothing was tested")
+    print(f"ok  kill: {killed} of {rounds} processes killed, {recovered} recoveries, {count} rows intact")
+
+
 def main():
-    if len(sys.argv) < 3 or sys.argv[2] not in ("sqlite", "corrupt"):
+    if len(sys.argv) < 3 or sys.argv[2] not in ("sqlite", "corrupt", "kill"):
         sys.exit(__doc__)
     binary, mode = os.path.abspath(sys.argv[1]), sys.argv[2]
     rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 50
@@ -128,6 +164,9 @@ def main():
         if mode == "sqlite":
             rows = sum(sqlite_round(binary, r, tmp) for _ in range(rounds))
             print(f"ok  sqlite: {rounds} rounds, {rounds * 360} statements, {rows} rows stored")
+            return
+        if mode == "kill":
+            kill_test(binary, r, tmp, rounds)
             return
         path = os.path.join(tmp, "clean.db")
         keys = r.sample(range(5000), 1500)

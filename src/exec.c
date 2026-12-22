@@ -88,7 +88,12 @@ int db_open(Db *db, const char *path, size_t cache_limit) {
     bool created;
     if (pager_open(&db->pager, path, cache_limit, &created) != 0) return -1;
     int rc = created ? bt_create(&db->pager, &db->pager.catalog_root) : load_catalog(db);
-    if (rc == 0 && created) rc = pager_commit(&db->pager);
+    if (rc == 0 && created) {
+        /* A database that exists always has a durable header: an empty file next
+         * to a log can only be an unfinished creation. */
+        rc = pager_commit(&db->pager);
+        if (rc == 0) rc = pager_checkpoint(&db->pager);
+    }
     if (rc != 0) db_close(db);
     return rc;
 }

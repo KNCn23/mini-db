@@ -13,6 +13,9 @@
 #define MAX_COLS 32
 #define MAX_NAME 63
 #define DEFAULT_CACHE 256 /* pages */
+#ifndef WAL_LIMIT
+#define WAL_LIMIT (4 * 1024 * 1024) /* checkpoint once the log is this large */
+#endif
 
 /* ---- on-disk integers are little-endian regardless of the host ---- */
 
@@ -30,7 +33,28 @@ static inline void wr64(uint8_t *p, int64_t v) {
     wr32(p + 4, (uint32_t)((uint64_t)v >> 32));
 }
 
+/* ---- file.c: the operating system. int results: 0 is success ---- */
+
+typedef struct File File;
+File *file_open(const char *path, bool create, bool *created); /* NULL and errno on failure */
+void file_close(File *f);
+int file_lock(File *f);                 /* exclusive, released when the file is closed */
+int64_t file_size(File *f);
+int file_read(File *f, int64_t off, void *buf, size_t n); /* 1: end of file, -1: error */
+int file_write(File *f, int64_t off, const void *buf, size_t n);
+int file_truncate(File *f, int64_t size);
+int file_sync(File *f);
+int file_remove(const char *path);
+int file_sync_dir(const char *path);    /* makes creation of the file at path durable */
+
 /* ---- pager.c: page cache over one file ---- */
+
+typedef struct {
+    char *path;
+    File *file;         /* NULL until this session writes something */
+    int64_t size;
+    uint64_t sum;       /* checksum of the log so far */
+} Wal;
 
 typedef struct Frame {
     uint32_t no;
@@ -45,14 +69,16 @@ typedef struct Frame {
 #define PAGER_BUCKETS 1024
 
 typedef struct {
-    FILE *file;
+    File *file;
+    Wal wal;
     uint32_t page_count, committed_count;
     uint32_t catalog_root;
     Frame *buckets[PAGER_BUCKETS];
     size_t nframes, cache_limit;
     uint64_t clock;
     uint64_t reads, writes;
-    bool broken;        /* a commit failed half way; refuse further work */
+    uint32_t recovered; /* statements restored from the log on opening */
+    bool broken;        /* a write failed half way; only reopening helps */
     char err[256];
 } Pager;
 
@@ -61,9 +87,18 @@ void pager_close(Pager *p);
 Frame *pager_get(Pager *p, uint32_t no);    /* pinned; NULL on error */
 Frame *pager_alloc(Pager *p);               /* pinned, zeroed, dirty */
 void pager_unpin(Frame *f);
-int pager_commit(Pager *p);
+int pager_commit(Pager *p);                 /* 0: durable */
+int pager_checkpoint(Pager *p);
 void pager_rollback(Pager *p);
 int pager_fail(Pager *p, const char *fmt, ...); /* records the message, returns -1 */
+
+/* ---- wal.c: write-ahead log ---- */
+
+int wal_append(Pager *p, uint32_t no, const uint8_t *data, bool commit);
+int wal_sync(Pager *p);
+int wal_truncate(Pager *p, int64_t size, uint64_t sum); /* durable when it returns */
+void wal_close(Pager *p, bool discard);
+int wal_recover(Pager *p);
 
 /* ---- btree.c: B+tree, int64 key -> up to MAX_PAYLOAD bytes ---- */
 

@@ -72,7 +72,7 @@ static void run(const char *name, int step) {
     uint32_t root = p.catalog_root;
     for (int i = 0; i < N; i++) {
         CHECK(bt_insert(&p, root, keys[i], buf, payload(keys[i], buf)) == BT_OK);
-        if (i % 16 == 0) CHECK(pager_commit(&p) == 0);
+        if (i % 64 == 0) CHECK(pager_commit(&p) == 0);
     }
     CHECK(bt_insert(&p, root, keys[7], buf, 0) == BT_DUP);
     CHECK(bt_insert(&p, root, 1, buf, MAX_PAYLOAD + 1) == BT_ERR);

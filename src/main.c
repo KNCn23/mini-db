@@ -71,9 +71,9 @@ static int meta(Db *db, char *line, bool *quit) {
         }
         if (bt_dump(&db->pager, t->root, stdout) != 0) return report(db);
     } else if (!strcmp(cmd, ".stats")) {
-        printf("%u pages, %zu cached, %llu reads, %llu writes\n", db->pager.page_count,
+        printf("%u pages, %zu cached, %llu reads, %llu writes, %lld bytes in the log\n", db->pager.page_count,
                db->pager.nframes, (unsigned long long)db->pager.reads,
-               (unsigned long long)db->pager.writes);
+               (unsigned long long)db->pager.writes, (long long)db->pager.wal.size);
     } else if (!strcmp(cmd, ".help")) {
         puts(".tables        list tables\n"
              ".schema        show CREATE statements\n"
@@ -168,6 +168,8 @@ int main(int argc, char **argv) {
 #endif
     Db db;
     if (db_open(&db, argv[1], DEFAULT_CACHE) != 0) return report(&db);
+    if (db.pager.recovered)
+        fprintf(stderr, "note: recovered %u statements after a crash\n", db.pager.recovered);
     int failed = argc == 3 ? (db_exec(&db, argv[2], print_row, stdout) != 0 ? report(&db) : 0) : shell(&db);
     db_close(&db);
     return failed;
