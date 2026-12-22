@@ -11,11 +11,13 @@
  *   and     := not {AND not}
  *   not     := NOT not | '(' or ')' | operand cmp operand
  *   operand := name | int | string
+ *
+ * The first error is recorded and turns the current token into TK_ERROR for good.
+ * Nothing accepts that token, so every rule and loop runs out by itself.
  */
 #include "minidb.h"
 
 #include <ctype.h>
-#include <setjmp.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +59,7 @@ void arena_free(Arena *a) {
 /* ---- lexer ---- */
 
 typedef enum {
-    TK_END, TK_NAME, TK_INT, TK_STR, TK_LP, TK_RP, TK_COMMA, TK_STAR, TK_SEMI,
+    TK_ERROR, TK_END, TK_NAME, TK_INT, TK_STR, TK_LP, TK_RP, TK_COMMA, TK_STAR, TK_SEMI,
     TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE
 } Tok;
 
@@ -74,20 +76,22 @@ typedef struct {
     int nodes, nesting;
     char *err;
     size_t errlen;
-    jmp_buf fail;
+    bool failed;
 } Parser;
 
-static _Noreturn void fail(Parser *p, const char *fmt, ...) {
+static void fail(Parser *p, const char *fmt, ...) {
+    if (p->failed) return;
+    p->failed = true;
+    p->tok = TK_ERROR;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(p->err, p->errlen, fmt, ap);
     va_end(ap);
-    longjmp(p->fail, 1);
 }
 
-static _Noreturn void unexpected(Parser *p, const char *wanted) {
+static void unexpected(Parser *p, const char *wanted) {
     if (p->tok == TK_END) fail(p, "syntax error: expected %s at end of input", wanted);
-    fail(p, "syntax error: expected %s near '%.*s'", wanted, (int)(p->len > 40 ? 40 : p->len), p->start);
+    else fail(p, "syntax error: expected %s near '%.*s'", wanted, (int)(p->len > 40 ? 40 : p->len), p->start);
 }
 
 static const char *skip_blank(const char *s) {
@@ -105,11 +109,16 @@ static void lex_int(Parser *p) {
     if (neg) s++;
     for (; isdigit((unsigned char)*s); s++) {
         unsigned digit = (unsigned)(*s - '0');
-        if (v > (max - digit) / 10) fail(p, "integer out of range");
+        if (v > (max - digit) / 10) {
+            fail(p, "integer out of range");
+            return;
+        }
         v = v * 10 + digit;
     }
-    if (isalpha((unsigned char)*s) || *s == '_' || *s == '.')
+    if (isalpha((unsigned char)*s) || *s == '_' || *s == '.') {
         fail(p, "syntax error: malformed number near '%.*s'", (int)(s - p->pos + 1), p->pos);
+        return;
+    }
     p->tok = TK_INT;
     p->val = (Value){.type = T_INT, .i = !neg ? (int64_t)v : v == max ? INT64_MIN : -(int64_t)v};
     p->pos = s;
@@ -119,7 +128,10 @@ static void lex_string(Parser *p) {
     const char *s = p->pos + 1;
     size_t n = 0;
     for (const char *q = s;; q++, n++) {
-        if (!*q) fail(p, "syntax error: unterminated string");
+        if (!*q) {
+            fail(p, "syntax error: unterminated string");
+            return;
+        }
         if (*q == '\'' && *++q != '\'') break;
     }
     char *buf = arena_alloc(p->a, n + 1);
@@ -133,6 +145,7 @@ static void lex_string(Parser *p) {
 }
 
 static void next(Parser *p) {
+    if (p->failed) return;
     const char *s = p->pos = p->start = skip_blank(p->pos);
     int width = 1;
     if (!*s) {
@@ -147,7 +160,10 @@ static void next(Parser *p) {
     } else if (isalpha((unsigned char)*s) || *s == '_') {
         size_t n = 0;
         while (isalnum((unsigned char)s[n]) || s[n] == '_') n++;
-        if (n > MAX_NAME) fail(p, "name too long: '%.20s...'", s);
+        if (n > MAX_NAME) {
+            fail(p, "name too long: '%.20s...'", s);
+            return;
+        }
         char *name = arena_alloc(p->a, n + 1);
         for (size_t i = 0; i < n; i++) name[i] = (char)tolower((unsigned char)s[i]);
         p->name = name;
@@ -176,7 +192,7 @@ static void next(Parser *p) {
                 break;
             }
             /* fall through */
-        default: fail(p, "syntax error: unexpected character '%c'", *s);
+        default: fail(p, "syntax error: unexpected character '%c'", *s); return;
         }
     }
     p->pos += width;
@@ -224,7 +240,10 @@ static const char *expect_name(Parser *p, const char *what) {
     static const char *const reserved[] = {"create", "table", "insert", "into", "values", "select",
                                            "from", "where", "limit", "and", "or", "not",
                                            "primary", "explain"};
-    if (p->tok != TK_NAME) unexpected(p, what);
+    if (p->tok != TK_NAME) {
+        unexpected(p, what);
+        return "";
+    }
     for (size_t i = 0; i < sizeof reserved / sizeof *reserved; i++)
         if (!strcmp(p->name, reserved[i])) unexpected(p, what);
     const char *name = p->name;
@@ -239,7 +258,10 @@ static void parse_create(Parser *p, Stmt *st) {
     st->table = expect_name(p, "a table name");
     expect(p, TK_LP, "'('");
     do {
-        if (st->ncols == MAX_COLS) fail(p, "too many columns, the limit is %d", MAX_COLS);
+        if (st->ncols == MAX_COLS) {
+            fail(p, "too many columns, the limit is %d", MAX_COLS);
+            return;
+        }
         Column *c = &st->cols[st->ncols];
         const char *name = expect_name(p, "a column name");
         for (int i = 0; i < st->ncols; i++)
@@ -273,7 +295,10 @@ static void parse_insert(Parser *p, Stmt *st) {
         expect(p, TK_LP, "'('");
         do {
             if (r->n == MAX_COLS) fail(p, "too many values, the limit is %d", MAX_COLS);
-            if (p->tok != TK_INT && p->tok != TK_STR) unexpected(p, "a value");
+            if (p->tok != TK_INT && p->tok != TK_STR) {
+                unexpected(p, "a value");
+                return;
+            }
             r->v[r->n++] = p->val;
             next(p);
         } while (accept(p, TK_COMMA));
@@ -352,7 +377,10 @@ static void parse_select(Parser *p, Stmt *st) {
         st->star = true;
     } else {
         do {
-            if (st->nsel == MAX_COLS) fail(p, "too many columns, the limit is %d", MAX_COLS);
+            if (st->nsel == MAX_COLS) {
+                fail(p, "too many columns, the limit is %d", MAX_COLS);
+                return;
+            }
             const char *name = expect_name(p, "a column name or '*'");
             if (st->nsel == 0 && !strcmp(name, "count") && accept(p, TK_LP)) {
                 expect(p, TK_STAR, "'*'");
@@ -388,7 +416,10 @@ static void parse_update(Parser *p, Stmt *st) {
         const char *name = expect_name(p, "a column name");
         for (int i = 0; i < st->nsel; i++)
             if (!strcmp(st->sel[i], name)) fail(p, "column '%s' is set twice", name);
-        if (st->nsel == MAX_COLS) fail(p, "too many columns, the limit is %d", MAX_COLS);
+        if (st->nsel == MAX_COLS) {
+            fail(p, "too many columns, the limit is %d", MAX_COLS);
+            return;
+        }
         expect(p, TK_EQ, "'='");
         st->sel[st->nsel] = name;
         st->set[st->nsel++] = parse_operand(p);
@@ -398,7 +429,6 @@ static void parse_update(Parser *p, Stmt *st) {
 
 int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen) {
     Parser p = {.a = a, .pos = *sql, .err = err, .errlen = errlen};
-    if (setjmp(p.fail)) return -1;
     memset(out, 0, sizeof *out);
     do next(&p);
     while (p.tok == TK_SEMI);
@@ -419,6 +449,7 @@ int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen) {
     }
     /* Do not advance past ';': the next statement is not ours to lex yet. */
     if (p.tok != TK_SEMI && p.tok != TK_END) unexpected(&p, "';'");
+    if (p.failed) return -1;
     *sql = p.pos;
     return 1;
 }

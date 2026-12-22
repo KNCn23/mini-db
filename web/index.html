@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mini-db: watch a B+tree grow</title>
+  <meta name="description" content="A SQL database written from scratch in C, running in your browser. Insert rows, watch its B+tree split and merge, then cut the power. EN/TR.">
+  <link rel="canonical" href="https://kncn23.github.io/mini-db/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="mini-db: watch a B+tree grow">
+  <meta property="og:description" content="A SQL database written from scratch in C, running in your browser.">
+  <meta property="og:url" content="https://kncn23.github.io/mini-db/">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Martian+Mono:wdth,wght@75..100,400..600&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%2317372f'/><rect x='5' y='2' width='6' height='4' fill='%23ffb52e'/><rect x='2' y='9' width='5' height='5' fill='%23fff'/><rect x='9' y='9' width='5' height='5' fill='%23fff'/></svg>">
+</head>
+<body>
+  <header>
+    <div>
+      <h1 data-t="title"></h1>
+      <p data-t="intro"></p>
+    </div>
+    <nav>
+      <button id="lang" type="button"></button>
+      <a href="https://github.com/KNCn23/mini-db" data-t="source"></a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="board" aria-labelledby="tree-title">
+      <div class="board-top">
+        <h2 id="tree-title" data-t="tree"></h2>
+        <div id="tables" role="group" data-t-label="tables"></div>
+        <p id="facts"></p>
+      </div>
+      <div id="stage" tabindex="0" data-t-label="tree"><svg id="tree" role="img" data-t-label="tree"></svg></div>
+      <div class="board-bottom">
+        <p id="what" aria-live="polite"></p>
+        <ul class="legend">
+          <li class="read" data-t="legendRead"></li>
+          <li class="changed" data-t="legendChanged"></li>
+          <li class="added" data-t="legendAdded"></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="actions" id="actions" role="group" data-t-label="actions">
+      <button type="button" data-do="append" data-t="append"></button>
+      <button type="button" data-do="scatter" data-t="scatter"></button>
+      <button type="button" data-do="remove" data-t="remove"></button>
+      <button type="button" data-do="find" data-t="find"></button>
+      <button type="button" data-do="restart" class="quiet" data-t="restart"></button>
+    </div>
+
+    <div class="columns">
+      <section aria-labelledby="sql-title">
+        <h2 id="sql-title" data-t="sqlTitle"></h2>
+        <form id="form">
+          <textarea id="sql" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" aria-labelledby="sql-title"></textarea>
+          <div class="form-row">
+            <button type="submit" class="primary" data-t="run"></button>
+            <span class="hint" data-t="runHint"></span>
+          </div>
+        </form>
+        <div class="examples" id="examples" role="group" data-t-label="examples"></div>
+        <ol id="log"></ol>
+      </section>
+
+      <section class="disk" aria-labelledby="disk-title">
+        <h2 id="disk-title" data-t="diskTitle"></h2>
+        <p data-t="diskIntro"></p>
+        <h3><span data-t="logFile"></span> <output id="log-count"></output></h3>
+        <div class="strip" id="log-strip"></div>
+        <h3><span data-t="dbFile"></span> <output id="file-count"></output></h3>
+        <div class="strip" id="file-strip"></div>
+        <button type="button" id="cut" class="danger" data-t="cut"></button>
+        <p id="cut-result" aria-live="polite"></p>
+      </section>
+    </div>
+  </main>
+
+  <footer><p data-t="footer"></p></footer>
+  <noscript><p>This page runs a database in your browser and needs JavaScript.</p></noscript>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

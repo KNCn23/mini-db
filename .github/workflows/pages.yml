@@ -1,0 +1,33 @@
+name: demo
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: python3 -m venv /tmp/zig && /tmp/zig/bin/pip install ziglang==0.17.1
+      - run: make web test_web ZIGCC="/tmp/zig/bin/python -m ziglang cc"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+  deploy:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

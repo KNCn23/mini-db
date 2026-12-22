@@ -7,9 +7,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#ifndef PAGE_SIZE
 #define PAGE_SIZE 4096
+#endif
 #define PAGE_HDR 12       /* b-tree page header size */
+#ifndef MAX_PAYLOAD
 #define MAX_PAYLOAD 1000  /* keeps at least four cells per leaf, so a split always fits */
+#endif
+_Static_assert(4 * (MAX_PAYLOAD + 12) <= PAGE_SIZE - PAGE_HDR, "MAX_PAYLOAD is too large");
 #define MAX_COLS 32
 #define MAX_NAME 63
 #define DEFAULT_CACHE 256 /* pages */
