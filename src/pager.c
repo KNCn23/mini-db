@@ -1,31 +1,16 @@
 /* Pager: caches fixed-size pages of the database file.
  *
  * Page 0 is the file header; every other page belongs to a B+tree. Dirty pages
- * are never evicted ("no-steal"), so nothing reaches the file before commit and
- * a failed statement is undone by simply forgetting its dirty frames.
+ * are never evicted ("no-steal"), so nothing reaches the disk before commit and
+ * a failed statement is undone by simply forgetting its dirty frames. A commit
+ * goes through the write-ahead log (wal.c) first.
  */
-#define _POSIX_C_SOURCE 200809L
-#define _FILE_OFFSET_BITS 64
-
 #include "minidb.h"
 
 #include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <io.h>
-#define seek64(f, off, wh) _fseeki64(f, off, wh)
-#define tell64(f) _ftelli64(f)
-#define sync_file(f) _commit(_fileno(f))
-#else
-#include <sys/types.h>
-#include <unistd.h>
-#define seek64(f, off, wh) fseeko(f, (off_t)(off), wh)
-#define tell64(f) ((int64_t)ftello(f))
-#define sync_file(f) fsync(fileno(f))
-#endif
 
 static const uint8_t MAGIC[8] = {'m', 'i', 'n', 'i', 'd', 'b', '0', '1'};
 
@@ -38,16 +23,14 @@ int pager_fail(Pager *p, const char *fmt, ...) {
 }
 
 static int read_page(Pager *p, uint32_t no, uint8_t *buf) {
-    if (seek64(p->file, (int64_t)no * PAGE_SIZE, SEEK_SET) != 0 ||
-        fread(buf, PAGE_SIZE, 1, p->file) != 1)
+    if (file_read(p->file, (int64_t)no * PAGE_SIZE, buf, PAGE_SIZE) != 0)
         return pager_fail(p, "cannot read page %u", no);
     p->reads++;
     return 0;
 }
 
 static int write_page(Pager *p, uint32_t no, const uint8_t *buf) {
-    if (seek64(p->file, (int64_t)no * PAGE_SIZE, SEEK_SET) != 0 ||
-        fwrite(buf, PAGE_SIZE, 1, p->file) != 1)
+    if (file_write(p->file, (int64_t)no * PAGE_SIZE, buf, PAGE_SIZE) != 0)
         return pager_fail(p, "cannot write page %u", no);
     p->writes++;
     return 0;
@@ -87,28 +70,57 @@ static Frame *new_frame(Pager *p, uint32_t no) {
     return f;
 }
 
+/* True if the file has content that mini-db did not write. Zeros are fine: a
+ * crash can leave them where the header has not arrived yet. */
+static bool is_foreign(File *f) {
+    static const uint8_t zeros[sizeof MAGIC];
+    uint8_t h[sizeof MAGIC];
+    return file_read(f, 0, h, sizeof h) != 0 ||
+           (memcmp(h, MAGIC, sizeof h) != 0 && memcmp(h, zeros, sizeof h) != 0);
+}
+
 int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created) {
     memset(p, 0, sizeof *p);
     p->cache_limit = cache_limit;
-    *created = false;
 
-    p->file = fopen(path, "r+b");
-    if (!p->file && errno == ENOENT) p->file = fopen(path, "w+b");
+    p->file = file_open(path, true, created);
     if (!p->file) return pager_fail(p, "cannot open '%s': %s", path, strerror(errno));
+    if (file_lock(p->file) != 0) {
+        pager_fail(p, "'%s' is in use by another process", path);
+        goto fail;
+    }
+    size_t n = strlen(path);
+    p->wal.path = malloc(n + 5);
+    if (!p->wal.path) {
+        pager_fail(p, "out of memory");
+        goto fail;
+    }
+    memcpy(p->wal.path, path, n);
+    memcpy(p->wal.path + n, "-wal", 5);
 
-    int64_t size = -1;
-    if (seek64(p->file, 0, SEEK_END) == 0) size = tell64(p->file);
+    int64_t size = file_size(p->file);
     if (size < 0) {
         pager_fail(p, "cannot determine the size of '%s'", path);
         goto fail;
     }
-    if (size == 0) {
-        p->page_count = 1;
+    if (size == 0) { /* new, or its creation never finished: a log would be stale */
         *created = true;
+        p->page_count = 1;
+        file_remove(p->wal.path);
+        if (file_sync_dir(path) != 0) {
+            pager_fail(p, "cannot create '%s'", path);
+            goto fail;
+        }
         return 0;
     }
+    if (is_foreign(p->file)) {
+        pager_fail(p, "'%s' is not a mini-db file", path);
+        goto fail;
+    }
+    if (wal_recover(p) != 0) goto fail;
 
     uint8_t h[PAGE_SIZE];
+    size = file_size(p->file);
     if (size < PAGE_SIZE || read_page(p, 0, h) != 0 || memcmp(h, MAGIC, sizeof MAGIC) != 0) {
         pager_fail(p, "'%s' is not a mini-db file", path);
         goto fail;
@@ -126,8 +138,10 @@ int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created) {
     return 0;
 
 fail:
-    fclose(p->file);
+    file_close(p->file);
     p->file = NULL;
+    free(p->wal.path);
+    p->wal.path = NULL;
     return -1;
 }
 
@@ -136,13 +150,25 @@ void pager_close(Pager *p) {
     for (int b = 0; b < PAGER_BUCKETS; b++)
         while (p->buckets[b]) drop(p, &p->buckets[b]);
     if (p->file) {
-        sync_file(p->file);
-        fclose(p->file);
+        /* The log may only go once the database file is safely on disk. */
+        bool clean = !p->broken && (!p->wal.file || file_sync(p->file) == 0);
+        wal_close(p, clean);
+        file_close(p->file);
     }
     p->file = NULL;
+    free(p->wal.path);
+    p->wal.path = NULL;
+}
+
+static int refuse(Pager *p) {
+    return pager_fail(p, "a write to disk failed; reopen the database to recover");
 }
 
 Frame *pager_get(Pager *p, uint32_t no) {
+    if (p->broken) {
+        refuse(p);
+        return NULL;
+    }
     if (no == 0 || no >= p->page_count) {
         pager_fail(p, "corrupt database: reference to page %u", no);
         return NULL;
@@ -175,34 +201,68 @@ Frame *pager_alloc(Pager *p) {
 
 void pager_unpin(Frame *f) { f->pins--; }
 
+/* Adds every changed page to the log, marking the last one as the commit. */
+static int log_changes(Pager *p, const uint8_t *header, size_t left) {
+    for (int b = 0; b < PAGER_BUCKETS; b++)
+        for (Frame *f = p->buckets[b]; f; f = f->hnext)
+            if (f->dirty && wal_append(p, f->no, f->data, --left == 0) != 0) return -1;
+    return header ? wal_append(p, 0, header, true) : 0;
+}
+
 int pager_commit(Pager *p) {
-    if (p->broken) return pager_fail(p, "database is unusable after a failed write");
+    if (p->broken) return refuse(p);
+    uint8_t h[PAGE_SIZE] = {0};
+    const uint8_t *header = p->page_count != p->committed_count ? h : NULL;
+    memcpy(h, MAGIC, sizeof MAGIC);
+    wr32(h + 8, PAGE_SIZE);
+    wr32(h + 12, p->page_count);
+    wr32(h + 16, p->catalog_root);
+    size_t changes = header != NULL;
+    for (int b = 0; b < PAGER_BUCKETS; b++)
+        for (Frame *f = p->buckets[b]; f; f = f->hnext) changes += f->dirty;
+    if (changes == 0) return 0;
+
+    int64_t old_size = p->wal.size;
+    uint64_t old_sum = p->wal.sum;
+    if (log_changes(p, header, changes) != 0) {
+        /* For example a full disk. Cut the log back and only this statement fails. */
+        char why[sizeof p->err];
+        memcpy(why, p->err, sizeof why);
+        if (wal_truncate(p, old_size, old_sum) != 0) p->broken = true;
+        memcpy(p->err, why, sizeof why);
+        return -1;
+    }
+    if (wal_sync(p) != 0) {
+        p->broken = true; /* no telling what is on disk */
+        return -1;
+    }
+
+    /* The statement is durable now. If anything below fails, the log still has
+     * it: report success, and let reopening repair the database file. */
     for (int b = 0; b < PAGER_BUCKETS; b++)
         for (Frame *f = p->buckets[b]; f; f = f->hnext)
             if (f->dirty) {
-                if (write_page(p, f->no, f->data) != 0) goto fail;
+                if (write_page(p, f->no, f->data) != 0) p->broken = true;
                 f->dirty = false;
             }
-    /* The header goes last. This is not crash-safe: that needs the write-ahead log. */
-    if (p->page_count != p->committed_count) {
-        uint8_t h[PAGE_SIZE] = {0};
-        memcpy(h, MAGIC, sizeof MAGIC);
-        wr32(h + 8, PAGE_SIZE);
-        wr32(h + 12, p->page_count);
-        wr32(h + 16, p->catalog_root);
-        if (write_page(p, 0, h) != 0) goto fail;
-    }
-    if (fflush(p->file) != 0) {
-        pager_fail(p, "cannot flush the database file: %s", strerror(errno));
-        goto fail;
-    }
+    if (header && write_page(p, 0, header) != 0) p->broken = true;
     p->committed_count = p->page_count;
     while (p->nframes > p->cache_limit && evict_one(p)) {}
+    if (!p->broken && p->wal.size > WAL_LIMIT) pager_checkpoint(p);
     return 0;
+}
 
-fail:
-    p->broken = true;
-    return -1;
+int pager_checkpoint(Pager *p) {
+    if (p->broken) return refuse(p);
+    if (file_sync(p->file) != 0) {
+        p->broken = true;
+        return pager_fail(p, "cannot sync the database file");
+    }
+    if (wal_truncate(p, 0, 0) != 0) {
+        p->broken = true;
+        return -1;
+    }
+    return 0;
 }
 
 void pager_rollback(Pager *p) {

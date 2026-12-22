@@ -1,7 +1,9 @@
 minidb
 test_btree
+test_crash
 fuzz-failure.*
 *.db
+*.db-wal
 *.exe
 *.pdb
 *.o
