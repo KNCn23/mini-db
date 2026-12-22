@@ -131,45 +131,56 @@ static bool decode_row(const Table *t, int64_t key, const uint8_t *p, size_t len
     return p == end;
 }
 
-static int insert_row(Db *db, const Table *t, const Row *r) {
+/* Checks the types of a row and packs it into buf[MAX_PAYLOAD]. *key is only set
+ * if the table has a primary key. */
+static int encode_row(Db *db, const Table *t, const Value *row, int64_t *key, uint8_t *buf, size_t *len) {
     Pager *p = &db->pager;
-    if (r->n != t->ncols)
-        return pager_fail(p, "table '%s' has %d columns but %d values were given", t->name, t->ncols, r->n);
-
-    uint8_t buf[MAX_PAYLOAD];
-    size_t len = 0;
-    int64_t key = 0;
-    for (int i = 0; i < r->n; i++) {
-        const Value *v = &r->v[i];
+    *len = 0;
+    for (int i = 0; i < t->ncols; i++) {
+        const Value *v = &row[i];
         if (v->type != t->cols[i].type)
             return pager_fail(p, "column '%s' is %s, got %s", t->cols[i].name,
                               type_name(t->cols[i].type), type_name(v->type));
         if (i == t->pk) {
-            key = v->i;
+            *key = v->i;
             continue;
         }
         size_t need = v->type == T_INT ? 8 : 2 + v->len;
-        if (need > sizeof buf - len)
+        if (need > MAX_PAYLOAD - *len)
             return pager_fail(p, "row too large, the limit is %d bytes", MAX_PAYLOAD);
         if (v->type == T_INT) {
-            wr64(buf + len, v->i);
+            wr64(buf + *len, v->i);
         } else {
-            wr16(buf + len, (uint32_t)v->len);
-            memcpy(buf + len + 2, v->s, v->len);
+            wr16(buf + *len, (uint32_t)v->len);
+            if (v->len) memcpy(buf + *len + 2, v->s, v->len);
         }
-        len += need;
+        *len += need;
     }
+    return 0;
+}
 
+static int insert_new(Db *db, const Table *t, int64_t key, const uint8_t *data, size_t len) {
+    int rc = bt_insert(&db->pager, t->root, key, data, len);
+    if (rc == BT_DUP)
+        return pager_fail(&db->pager, "duplicate primary key %" PRId64 " in table '%s'", key, t->name);
+    return rc;
+}
+
+static int insert_row(Db *db, const Table *t, const Row *r) {
+    Pager *p = &db->pager;
+    if (r->n != t->ncols)
+        return pager_fail(p, "table '%s' has %d columns but %d values were given", t->name, t->ncols, r->n);
+    uint8_t buf[MAX_PAYLOAD];
+    size_t len;
+    int64_t key = 0;
+    if (encode_row(db, t, r->v, &key, buf, &len) != 0) return -1;
     if (t->pk < 0) {
         bool empty;
         if (bt_last_key(p, t->root, &key, &empty) != BT_OK) return -1;
         if (!empty && key == INT64_MAX) return pager_fail(p, "table '%s' is full", t->name);
         key = empty ? 1 : key + 1;
     }
-    int rc = bt_insert(p, t->root, key, buf, len);
-    if (rc == BT_DUP)
-        return pager_fail(p, "duplicate primary key %" PRId64 " in table '%s'", key, t->name);
-    return rc;
+    return insert_new(db, t, key, buf, len);
 }
 
 /* ---- WHERE ---- */
@@ -219,7 +230,7 @@ static bool matches(const Expr *e, const Value *row) {
     }
 }
 
-/* ---- SELECT ---- */
+/* ---- scanning ---- */
 
 typedef struct { int64_t lo, hi; bool none; } Range;
 
@@ -271,6 +282,45 @@ static void explain(const Table *t, const Range *r, RowFn fn, void *ctx) {
     fn(ctx, &(Value){.type = T_TEXT, .s = s, .len = strlen(s)}, 1);
 }
 
+/* Walks over the rows that match a WHERE clause. */
+typedef struct {
+    Db *db;
+    const Table *t;
+    const Expr *where;
+    Range range;
+    Cursor c;
+    bool started;
+} Scan;
+
+static int scan_init(Scan *s, Db *db, const Table *t, Expr *where) {
+    *s = (Scan){.db = db, .t = t, .where = where, .range = {INT64_MIN, INT64_MAX, false}};
+    if (where && bind(db, t, where) != 0) return -1;
+    if (where && t->pk >= 0) narrow(where, t->pk, &s->range);
+    return 0;
+}
+
+/* Returns 1 with the next row, 0 at the end, -1 on error. TEXT values stay valid
+ * until the next call. The table must not change while a scan is open. */
+static int scan_next(Scan *s, int64_t *key, Value *row) {
+    Pager *p = &s->db->pager;
+    if (s->range.none || s->range.lo > s->range.hi) return 0;
+    for (;;) {
+        int rc = s->started ? bt_next(&s->c) : bt_seek(&s->c, p, s->t->root, s->range.lo);
+        s->started = true;
+        if (rc != BT_OK) return -1;
+        if (!bt_valid(&s->c)) return 0;
+        const uint8_t *data;
+        size_t len;
+        bt_entry(&s->c, key, &data, &len);
+        if (*key > s->range.hi) return 0;
+        if (!decode_row(s->t, *key, data, len, row))
+            return pager_fail(p, "corrupt database: bad row %" PRId64 " in '%s'", *key, s->t->name);
+        if (!s->where || matches(s->where, row)) return 1;
+    }
+}
+
+static void scan_close(Scan *s) { bt_close(&s->c); }
+
 static int run_select(Db *db, const Table *t, Stmt *st, RowFn fn, void *ctx) {
     int cols[MAX_COLS], n = st->nsel;
     if (st->star) {
@@ -280,43 +330,148 @@ static int run_select(Db *db, const Table *t, Stmt *st, RowFn fn, void *ctx) {
         for (int i = 0; i < n; i++)
             if ((cols[i] = find_column(db, t, st->sel[i])) < 0) return -1;
     }
-    if (st->where && bind(db, t, st->where) != 0) return -1;
-
-    Range r = {INT64_MIN, INT64_MAX, false};
-    if (st->where && t->pk >= 0) narrow(st->where, t->pk, &r);
+    Scan s;
+    if (scan_init(&s, db, t, st->where) != 0) return -1;
     if (st->explain) {
-        explain(t, &r, fn, ctx);
+        explain(t, &s.range, fn, ctx);
         return 0;
     }
+    if (st->limit == 0) return 0;
 
-    int64_t found = 0;
-    Cursor c = {0};
-    int rc = 0;
-    if (!r.none && r.lo <= r.hi && st->limit != 0) rc = bt_seek(&c, &db->pager, t->root, r.lo);
-    while (rc == 0 && bt_valid(&c)) {
-        int64_t key;
-        const uint8_t *data;
-        size_t len;
-        Value row[MAX_COLS], out[MAX_COLS];
-        bt_entry(&c, &key, &data, &len);
-        if (key > r.hi) break;
-        if (!decode_row(t, key, data, len, row)) {
-            rc = pager_fail(&db->pager, "corrupt database: bad row %" PRId64 " in '%s'", key, t->name);
-            break;
-        }
-        if (!st->where || matches(st->where, row)) {
-            found++;
-            if (!st->count) {
-                for (int i = 0; i < n; i++) out[i] = row[cols[i]];
-                fn(ctx, out, n);
-                if (found == st->limit) break;
-            }
-        }
-        rc = bt_next(&c);
+    int64_t key, found = 0;
+    Value row[MAX_COLS], out[MAX_COLS];
+    int rc;
+    while ((rc = scan_next(&s, &key, row)) == 1) {
+        found++;
+        if (st->count) continue;
+        for (int i = 0; i < n; i++) out[i] = row[cols[i]];
+        fn(ctx, out, n);
+        if (found == st->limit) break;
     }
-    bt_close(&c);
-    if (rc == 0 && st->count && st->limit != 0) fn(ctx, &(Value){.type = T_INT, .i = found}, 1);
+    scan_close(&s);
+    if (rc >= 0 && st->count) fn(ctx, &(Value){.type = T_INT, .i = found}, 1);
+    return rc < 0 ? -1 : 0;
+}
+
+/* ---- DELETE and UPDATE: first find every row, then change the tree ---- */
+
+typedef struct { uint8_t *d; size_t len, cap; } Bytes;
+
+static int push(Db *db, Bytes *b, const void *d, size_t n) {
+    if (n > b->cap - b->len) {
+        size_t cap = (b->len + n) * 2;
+        uint8_t *bigger = realloc(b->d, cap);
+        if (!bigger) return pager_fail(&db->pager, "out of memory");
+        b->d = bigger;
+        b->cap = cap;
+    }
+    if (n) memcpy(b->d + b->len, d, n);
+    b->len += n;
+    return 0;
+}
+
+/* The scan has just seen this row, so it can only be missing in a damaged tree. */
+static int must_exist(Db *db, int rc, int64_t key) {
+    if (rc != BT_MISSING) return rc;
+    return pager_fail(&db->pager, "corrupt database: row %" PRId64 " cannot be found again", key);
+}
+
+static int run_delete(Db *db, const Table *t, Stmt *st, RowFn fn, void *ctx) {
+    Scan s;
+    if (scan_init(&s, db, t, st->where) != 0) return -1;
+    if (st->explain) {
+        explain(t, &s.range, fn, ctx);
+        return 0;
+    }
+    Bytes keys = {0};
+    int64_t key;
+    Value row[MAX_COLS];
+    int rc;
+    while ((rc = scan_next(&s, &key, row)) == 1)
+        if ((rc = push(db, &keys, &key, sizeof key)) != 0) break;
+    scan_close(&s);
+    for (size_t at = 0; rc == 0 && at < keys.len; at += sizeof key) {
+        memcpy(&key, keys.d + at, sizeof key);
+        rc = must_exist(db, bt_delete(&db->pager, t->root, key), key);
+    }
+    free(keys.d);
     return rc;
+}
+
+typedef struct { int64_t from, to; size_t len; } Change; /* followed by the new payload */
+
+/* All rows that move to another key are taken out before any is put back, so
+ * "SET id = other" does not depend on the order of the rows. */
+static int apply_changes(Db *db, const Table *t, const Bytes *b) {
+    Change c;
+    for (size_t at = 0; at < b->len; at += sizeof c + c.len) {
+        memcpy(&c, b->d + at, sizeof c);
+        if (c.from != c.to && must_exist(db, bt_delete(&db->pager, t->root, c.from), c.from) != 0) return -1;
+    }
+    for (size_t at = 0; at < b->len; at += sizeof c + c.len) {
+        memcpy(&c, b->d + at, sizeof c);
+        const uint8_t *data = b->d + at + sizeof c;
+        int rc = c.from != c.to ? insert_new(db, t, c.to, data, c.len)
+                                : must_exist(db, bt_update(&db->pager, t->root, c.to, data, c.len), c.to);
+        if (rc != 0) return -1;
+    }
+    return 0;
+}
+
+static int run_update(Db *db, const Table *t, Stmt *st, RowFn fn, void *ctx) {
+    int cols[MAX_COLS];
+    for (int i = 0; i < st->nsel; i++) {
+        if ((cols[i] = find_column(db, t, st->sel[i])) < 0 || bind(db, t, st->set[i]) != 0) return -1;
+        Type want = t->cols[cols[i]].type;
+        Type got = st->set[i]->op == E_COL ? t->cols[st->set[i]->col].type : st->set[i]->lit.type;
+        if (want != got)
+            return pager_fail(&db->pager, "column '%s' is %s, got %s", st->sel[i], type_name(want), type_name(got));
+    }
+    Scan s;
+    if (scan_init(&s, db, t, st->where) != 0) return -1;
+    if (st->explain) {
+        explain(t, &s.range, fn, ctx);
+        return 0;
+    }
+    Bytes changes = {0};
+    int64_t key;
+    Value row[MAX_COLS], new[MAX_COLS];
+    int rc;
+    while ((rc = scan_next(&s, &key, row)) == 1) {
+        memcpy(new, row, sizeof(Value) * (size_t)t->ncols);
+        for (int i = 0; i < st->nsel; i++)
+            new[cols[i]] = st->set[i]->op == E_COL ? row[st->set[i]->col] : st->set[i]->lit;
+        uint8_t buf[MAX_PAYLOAD];
+        Change c = {.from = key, .to = key};
+        if ((rc = encode_row(db, t, new, &c.to, buf, &c.len)) != 0) break;
+        if ((rc = push(db, &changes, &c, sizeof c)) != 0 || (rc = push(db, &changes, buf, c.len)) != 0) break;
+    }
+    scan_close(&s);
+    if (rc == 0) rc = apply_changes(db, t, &changes);
+    free(changes.d);
+    return rc;
+}
+
+/* ---- integrity ---- */
+
+int db_check(Db *db, FILE *out) {
+    TreeStats st;
+    if (bt_check(&db->pager, db->pager.catalog_root, &st) != 0) return -1;
+    uint64_t pages = 1 + (uint64_t)st.leaves + st.interiors;
+    for (int i = 0; i < db->ntables; i++) {
+        if (bt_check(&db->pager, db->tables[i].root, &st) != 0) return -1;
+        pages += (uint64_t)st.leaves + st.interiors;
+        if (out)
+            fprintf(out, "%s: ok, %" PRIu64 " rows, depth %d, %u leaf + %u interior pages\n",
+                    db->tables[i].name, st.rows, st.depth, st.leaves, st.interiors);
+    }
+    uint32_t unused;
+    if (pager_count_free(&db->pager, &unused) != 0) return -1;
+    if (out && unused) fprintf(out, "free: %u pages\n", unused);
+    if (pages + unused != db->pager.page_count)
+        return pager_fail(&db->pager, "corrupt database: %" PRIu64 " pages in use or free, but the file has %u",
+                          pages + unused, db->pager.page_count);
+    return 0;
 }
 
 /* ---- statements ---- */
@@ -354,6 +509,8 @@ static int run(Db *db, Stmt *st, RowFn fn, void *ctx) {
     const Table *t = db_table(db, st->table);
     if (!t) return pager_fail(&db->pager, "no such table '%s'", st->table);
     if (st->kind == S_SELECT) return run_select(db, t, st, fn, ctx);
+    if (st->kind == S_DELETE) return run_delete(db, t, st, fn, ctx);
+    if (st->kind == S_UPDATE) return run_update(db, t, st, fn, ctx);
     for (const Row *r = st->rows; r; r = r->next)
         if (insert_row(db, t, r) != 0) return -1;
     return 0;

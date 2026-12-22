@@ -10,7 +10,11 @@
  * Leaf cell:      key i64 | length u16 | payload
  * Interior cell:  child u32 | key i64    -- child holds keys <= key
  *
- * A tree's root never moves: when it splits, its content moves to a new page.
+ * A tree's root never moves: when it splits, its content moves to a new page, and
+ * when only one child is left, that child's content moves back into it.
+ *
+ * After a delete, a page that is less than a quarter full is merged with a
+ * neighbour, or evened out with it when they do not fit into one page.
  */
 #include "minidb.h"
 
@@ -50,19 +54,46 @@ static void put_cell(uint8_t *d, int pos, const uint8_t *c, int size) {
     wr16(d + 4, (uint32_t)start);
 }
 
-/* A page from disk is untrusted: make sure no offset can lead outside it. */
+/* Closes the gap, so that free space is always in one piece. */
+static void remove_cell(uint8_t *d, int pos) {
+    int n = ncells(d), start = rd16(d + 4), off = rd16(d + PAGE_HDR + 2 * pos);
+    int size = cell_size(d[0], d + off);
+    uint8_t *slot = d + PAGE_HDR + 2 * pos;
+    memmove(d + start + size, d + start, (size_t)(off - start));
+    memmove(slot, slot + 2, (size_t)(n - pos - 1) * 2);
+    for (int i = 0; i < n - 1; i++) {
+        uint8_t *s = d + PAGE_HDR + 2 * i;
+        if (rd16(s) < off) wr16(s, (uint32_t)(rd16(s) + size));
+    }
+    wr16(d + 2, (uint32_t)n - 1);
+    wr16(d + 4, (uint32_t)(start + size));
+}
+
+static void set_child(uint8_t *d, int i, uint32_t no) {
+    if (i == ncells(d)) wr32(d + 8, no);
+    else wr32(d + rd16(d + PAGE_HDR + 2 * i), no);
+}
+
+/* A page from disk is untrusted: make sure that no offset leads outside it and
+ * that the cells fill the cell area without gaps or overlaps, since splitting and
+ * merging rely on their sizes adding up. */
 static bool layout_ok(const uint8_t *d) {
     int n = ncells(d), start = rd16(d + 4);
     if ((d[0] != LEAF && d[0] != INTERIOR) || start > PAGE_SIZE || PAGE_HDR + 2 * n > start)
         return false;
     if (d[0] == INTERIOR && n == 0) return false;
+    bool begins[PAGE_SIZE] = {false};
     for (int i = 0; i < n; i++) {
         int off = rd16(d + PAGE_HDR + 2 * i);
         if (off < start || off + (d[0] == LEAF ? LEAF_CELL : INTERIOR_CELL) > PAGE_SIZE) return false;
         if (off + cell_size(d[0], d + off) > PAGE_SIZE) return false;
         if (i && key_at(d, i - 1) >= key_at(d, i)) return false;
+        begins[off] = true;
     }
-    return true;
+    int count = 0;
+    for (int off = start; off < PAGE_SIZE; off += cell_size(d[0], d + off), count++)
+        if (!begins[off]) return false;
+    return count == n;
 }
 
 static Frame *get(Pager *p, uint32_t no) {
@@ -74,6 +105,18 @@ static Frame *get(Pager *p, uint32_t no) {
             return NULL;
         }
         f->checked = true;
+    }
+    return f;
+}
+
+/* Like get, for pages about to be changed. Whoever changes a tree holds pins on
+ * the path from the root, so a page that is pinned already closes a cycle. */
+static Frame *get_unshared(Pager *p, uint32_t no) {
+    Frame *f = get(p, no);
+    if (f && f->pins != 1) {
+        pager_fail(p, "corrupt database: page %u is used twice", no);
+        pager_unpin(f);
+        return NULL;
     }
     return f;
 }
@@ -104,6 +147,34 @@ typedef struct {
     uint32_t right; /* new page with everything above sep */
 } Split;
 
+/* Where to divide cells between two pages so that both get about half the bytes. */
+static int middle(const int *sizes, int total, int bytes) {
+    int cut = 0, left = 0;
+    while (cut < total - 1 && left + sizes[cut] + 2 <= bytes / 2) left += sizes[cut++] + 2;
+    return cut ? cut : 1;
+}
+
+/* Rewrites two neighbours: cells [0, cut) go left, the rest goes right. Returns
+ * the separator. The cells must not point into the pages themselves. */
+static int64_t fill_pair(Frame *l, Frame *r, int type, uint32_t link, const uint8_t **cells,
+                         const int *sizes, int total, int cut) {
+    int64_t sep;
+    int from = cut;
+    init_page(r->data, type, link);
+    if (type == LEAF) {
+        init_page(l->data, LEAF, r->no);
+        sep = rd64(cells[cut - 1]);
+    } else {
+        /* The middle cell moves up; its child becomes the left page's last child. */
+        init_page(l->data, INTERIOR, rd32(cells[cut]));
+        sep = rd64(cells[cut] + 4);
+        from = cut + 1;
+    }
+    for (int i = 0; i < cut; i++) put_cell(l->data, i, cells[i], sizes[i]);
+    for (int i = from; i < total; i++) put_cell(r->data, i - from, cells[i], sizes[i]);
+    return sep;
+}
+
 /* Adds a cell to a page, splitting the page in two when it does not fit. */
 static int add_cell(Pager *p, Frame *f, int pos, const uint8_t *c, int size, Split *sp) {
     uint8_t *d = f->data;
@@ -127,31 +198,10 @@ static int add_cell(Pager *p, Frame *f, int pos, const uint8_t *c, int size, Spl
         bytes += sizes[i] + 2;
     }
 
-    int cut; /* cells [0, cut) stay */
-    if (type == LEAF && pos == n && link_of(old) == 0) {
-        cut = n; /* appending at the very end: leave full pages behind */
-    } else {
-        int left = 0;
-        for (cut = 0; cut < total - 1 && left + sizes[cut] + 2 <= bytes / 2; cut++)
-            left += sizes[cut] + 2;
-        if (cut == 0) cut = 1;
-    }
-
-    int from = cut;
-    if (type == LEAF) {
-        init_page(rf->data, LEAF, link_of(old));
-        init_page(d, LEAF, rf->no);
-        sp->sep = rd64(cells[cut - 1]);
-    } else {
-        /* The middle cell moves up; its child becomes the left page's last child. */
-        init_page(rf->data, INTERIOR, link_of(old));
-        init_page(d, INTERIOR, rd32(cells[cut]));
-        sp->sep = rd64(cells[cut] + 4);
-        from = cut + 1;
-    }
-    for (int i = 0; i < cut; i++) put_cell(d, i, cells[i], sizes[i]);
-    for (int i = from; i < total; i++) put_cell(rf->data, i - from, cells[i], sizes[i]);
-
+    /* Appending at the very end: leave full pages behind. */
+    bool append = type == LEAF && pos == n && link_of(old) == 0;
+    int cut = append ? n : middle(sizes, total, bytes);
+    sp->sep = fill_pair(f, rf, type, link_of(old), cells, sizes, total, cut);
     sp->happened = true;
     sp->right = rf->no;
     pager_unpin(rf);
@@ -161,7 +211,7 @@ static int add_cell(Pager *p, Frame *f, int pos, const uint8_t *c, int size, Spl
 static int insert_into(Pager *p, uint32_t no, int64_t key, const uint8_t *c, int size, int depth,
                        Split *sp) {
     if (depth > MAX_DEPTH) return pager_fail(p, "corrupt database: tree too deep");
-    Frame *f = get(p, no);
+    Frame *f = get_unshared(p, no);
     if (!f) return BT_ERR;
     uint8_t *d = f->data;
     int pos = lower_bound(d, key), rc;
@@ -179,8 +229,7 @@ static int insert_into(Pager *p, uint32_t no, int64_t key, const uint8_t *c, int
             uint8_t nc[INTERIOR_CELL];
             wr32(nc, child);
             wr64(nc + 4, below.sep);
-            if (pos == ncells(d)) wr32(d + 8, below.right);
-            else wr32(d + rd16(d + PAGE_HDR + 2 * pos), below.right);
+            set_child(d, pos, below.right);
             rc = add_cell(p, f, pos, nc, INTERIOR_CELL, sp);
         }
     }
@@ -216,6 +265,117 @@ int bt_insert(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t 
     pager_unpin(lf);
     pager_unpin(rf);
     return BT_OK;
+}
+
+/* Merges or evens out the children i and i + 1 of an interior page. */
+static int rebalance(Pager *p, Frame *f, int i) {
+    uint8_t *d = f->data;
+    int rc = BT_ERR;
+    Frame *l = get_unshared(p, child_at(d, i)), *r = l ? get_unshared(p, child_at(d, i + 1)) : NULL;
+    if (!r) goto done;
+    int type = l->data[0];
+    if (r->data[0] != type) {
+        pager_fail(p, "corrupt database: mismatched children in page %u", f->no);
+        goto done;
+    }
+    if (pager_touch(p, f) != 0 || pager_touch(p, l) != 0 || pager_touch(p, r) != 0) goto done;
+
+    uint8_t oldl[PAGE_SIZE], oldr[PAGE_SIZE], down[INTERIOR_CELL];
+    memcpy(oldl, l->data, PAGE_SIZE);
+    memcpy(oldr, r->data, PAGE_SIZE);
+    const uint8_t *cells[2 * MAX_CELLS + 1];
+    int sizes[2 * MAX_CELLS + 1], total = 0, bytes = 0;
+    for (int k = 0; k < ncells(oldl); k++) cells[total++] = cell(oldl, k);
+    if (type == INTERIOR) { /* the separator comes down between the two halves */
+        wr32(down, link_of(oldl));
+        wr64(down + 4, key_at(d, i));
+        cells[total++] = down;
+    }
+    for (int k = 0; k < ncells(oldr); k++) cells[total++] = cell(oldr, k);
+    for (int k = 0; k < total; k++) bytes += (sizes[k] = cell_size(type, cells[k])) + 2;
+
+    if (bytes <= PAGE_SIZE - PAGE_HDR) {
+        init_page(l->data, type, link_of(oldr));
+        for (int k = 0; k < total; k++) put_cell(l->data, k, cells[k], sizes[k]);
+        set_child(d, i + 1, l->no);
+        remove_cell(d, i);
+        rc = pager_free(p, r);
+    } else {
+        int64_t sep = fill_pair(l, r, type, link_of(oldr), cells, sizes, total, middle(sizes, total, bytes));
+        wr64(d + rd16(d + PAGE_HDR + 2 * i) + 4, sep);
+        rc = BT_OK;
+    }
+done:
+    if (l) pager_unpin(l);
+    if (r) pager_unpin(r);
+    return rc;
+}
+
+/* *sparse tells the caller that the page needs rebalancing. */
+static int delete_from(Pager *p, uint32_t no, int64_t key, int depth, bool *sparse) {
+    if (depth > MAX_DEPTH) return pager_fail(p, "corrupt database: tree too deep");
+    Frame *f = get_unshared(p, no);
+    if (!f) return BT_ERR;
+    uint8_t *d = f->data;
+    int pos = lower_bound(d, key), rc;
+
+    if (d[0] == LEAF) {
+        if (pos == ncells(d) || key_at(d, pos) != key) rc = BT_MISSING;
+        else if ((rc = pager_touch(p, f)) == BT_OK) remove_cell(d, pos);
+    } else {
+        /* Separators stay as they are: they only have to divide the keys. */
+        bool below = false;
+        rc = delete_from(p, child_at(d, pos), key, depth + 1, &below);
+        if (rc == BT_OK && below) rc = rebalance(p, f, pos < ncells(d) ? pos : pos - 1);
+    }
+    *sparse = free_space(d) > (PAGE_SIZE - PAGE_HDR) * 3 / 4;
+    pager_unpin(f);
+    return rc;
+}
+
+int bt_delete(Pager *p, uint32_t root, int64_t key) {
+    bool sparse;
+    int rc = delete_from(p, root, key, 1, &sparse);
+    if (rc != BT_OK) return rc;
+
+    /* rebalance can leave the root with a single child: the tree gets flatter.
+     * Look at the page directly, because without cells it is not a valid one. */
+    Frame *rf = pager_get(p, root);
+    if (!rf) return BT_ERR;
+    if (rf->data[0] == INTERIOR && ncells(rf->data) == 0) {
+        Frame *cf = get_unshared(p, link_of(rf->data));
+        if (!cf) rc = BT_ERR;
+        else {
+            rc = pager_touch(p, rf);
+            if (rc == BT_OK) {
+                memcpy(rf->data, cf->data, PAGE_SIZE);
+                rc = pager_free(p, cf);
+            }
+            pager_unpin(cf);
+        }
+    }
+    pager_unpin(rf);
+    return rc;
+}
+
+int bt_update(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t len) {
+    Cursor c;
+    if (bt_seek(&c, p, root, key) != BT_OK) return BT_ERR;
+    if (!bt_valid(&c) || key_at(c.f->data, c.idx) != key) {
+        bt_close(&c);
+        return BT_MISSING;
+    }
+    uint8_t *d = c.f->data;
+    int off = rd16(d + PAGE_HDR + 2 * c.idx), rc = BT_OK;
+    bool same_size = rd16(d + off + 8) == len;
+    if (same_size) {
+        rc = pager_touch(p, c.f);
+        if (rc == BT_OK && len) memcpy(d + off + LEAF_CELL, data, len);
+    }
+    bt_close(&c);
+    if (same_size) return rc;
+    rc = bt_delete(p, root, key);
+    return rc == BT_OK ? bt_insert(p, root, key, data, len) : rc;
 }
 
 int bt_last_key(Pager *p, uint32_t root, int64_t *key, bool *empty) {

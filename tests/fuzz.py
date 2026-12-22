@@ -43,7 +43,20 @@ def condition(r, depth=0):
 
 
 def statement(r):
-    if r.random() < 0.5:
+    kind = r.random()
+    if kind < 0.2:  # change or delete rows, mostly in a narrow range
+        where = condition(r)
+        if r.random() < 0.8:
+            low = r.randint(-3000, 3000)
+            where = f"id >= {low} AND id < {low + r.randint(1, 300)} AND ({where})"
+        if kind < 0.07:
+            return f"DELETE FROM t WHERE {where}"
+        if kind < 0.1:
+            return f"UPDATE t SET id = {r.randint(-3000, 3000)} WHERE id = {r.randint(-3000, 3000)} OR {where}"
+        what = r.choice([f"n = {r.randint(-600, 600)}", f"s = {quote(r.choice(TEXTS))}",
+                         f"n = id, s = {quote(r.choice(TEXTS))}"])
+        return f"UPDATE t SET {what} WHERE {where}"
+    if kind < 0.6:
         rows = []
         for _ in range(r.choice([1, 1, 5, 40])):
             key = r.choice(BOUNDARY) if r.random() < 0.002 else r.randint(-3000, 3000)
@@ -91,6 +104,8 @@ def sqlite_round(binary, r, tmp):
         script += batch
         res = run(binary, path, ";\n".join(batch) + ";\n.check\n")
         got = res.stdout.decode().splitlines()
+        if got and got[-1].startswith("free: "):  # .check adds this line if there are any
+            got.pop()
         count = reference.execute("SELECT COUNT(*) FROM t").fetchone()[0]
         if in_txn:  # mini-db rolls back when it exits
             reference.execute("ROLLBACK")
@@ -118,7 +133,8 @@ def corrupt_round(binary, r, tmp, clean):
     with open(path, "wb") as f:
         f.write(data)
     res = run(binary, path, ".check\nSELECT * FROM t;\nSELECT * FROM t WHERE id > 100;\n.btree t\n"
-                            "INSERT INTO t VALUES (5001, 1, 'x');\nSELECT COUNT(*) FROM t;\n")
+                            "INSERT INTO t VALUES (5001, 1, 'x');\nUPDATE t SET s = 'z' WHERE id < 900;\n"
+                            "DELETE FROM t WHERE id > 700;\nINSERT INTO t VALUES (5002, 1, 'x');\nSELECT COUNT(*) FROM t;\n")
     if res.returncode not in (0, 1):
         with open("fuzz-failure.db", "wb") as f:
             f.write(data)
@@ -178,7 +194,8 @@ def main():
         path = os.path.join(tmp, "clean.db")
         keys = r.sample(range(5000), 1500)
         rows = ", ".join(f"({k}, {k * 7}, {quote(r.choice(TEXTS))})" for k in keys)
-        run(binary, path, f"CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT); INSERT INTO t VALUES {rows};")
+        run(binary, path, f"CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT); INSERT INTO t VALUES {rows};"
+                          "DELETE FROM t WHERE id > 1000 AND id < 2000;")
         with open(path, "rb") as f:
             clean = f.read()
         found = sum(corrupt_round(binary, r, tmp, clean) for _ in range(rounds))

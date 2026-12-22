@@ -1,6 +1,7 @@
 /* Pager: caches fixed-size pages of the database file.
  *
- * Page 0 is the file header; every other page belongs to a B+tree. Dirty pages
+ * Page 0 is the file header; every other page belongs to a B+tree or to the list
+ * of free pages (byte 0: type 3, bytes 8..11: next free page). Dirty pages
  * are never evicted ("no-steal"), so nothing reaches the disk before commit and
  * a rollback simply forgets the dirty frames. A commit goes through the
  * write-ahead log (wal.c) first.
@@ -15,6 +16,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum { FREE_PAGE = 3 }; /* btree.c uses types 1 and 2 */
 
 static const uint8_t MAGIC[8] = {'m', 'i', 'n', 'i', 'd', 'b', '0', '1'};
 
@@ -132,7 +135,9 @@ int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created) {
     }
     p->page_count = p->stmt_count = p->committed_count = rd32(h + 12);
     p->catalog_root = rd32(h + 16);
-    if (rd32(h + 8) != PAGE_SIZE || p->catalog_root == 0 || p->catalog_root >= p->page_count) {
+    p->free_head = p->stmt_free = p->committed_free = rd32(h + 20);
+    if (rd32(h + 8) != PAGE_SIZE || p->catalog_root == 0 || p->catalog_root >= p->page_count ||
+        p->free_head >= p->page_count) {
         pager_fail(p, "'%s' has a corrupt header", path);
         goto fail;
     }
@@ -192,7 +197,32 @@ Frame *pager_get(Pager *p, uint32_t no) {
     return f;
 }
 
+/* Pins the free page no and returns its successor in *next. */
+static Frame *get_free(Pager *p, uint32_t no, uint32_t *next) {
+    Frame *f = pager_get(p, no);
+    if (f && f->data[0] != FREE_PAGE) {
+        pager_fail(p, "corrupt database: page %u in the free list is in use", no);
+        pager_unpin(f);
+        return NULL;
+    }
+    if (f) *next = rd32(f->data + 8);
+    return f;
+}
+
 Frame *pager_alloc(Pager *p) {
+    if (p->free_head) {
+        uint32_t next;
+        Frame *f = get_free(p, p->free_head, &next);
+        if (!f) return NULL;
+        if (pager_touch(p, f) != 0) {
+            pager_unpin(f);
+            return NULL;
+        }
+        memset(f->data, 0, PAGE_SIZE);
+        f->checked = true;
+        p->free_head = next;
+        return f;
+    }
     if (p->page_count == UINT32_MAX) {
         pager_fail(p, "database is full");
         return NULL;
@@ -203,6 +233,27 @@ Frame *pager_alloc(Pager *p) {
     f->checked = true;
     pager_touch(p, f); /* cannot fail: a clean page needs no copy */
     return f;
+}
+
+int pager_free(Pager *p, Frame *f) {
+    if (pager_touch(p, f) != 0) return -1;
+    memset(f->data, 0, PAGE_SIZE);
+    f->data[0] = FREE_PAGE;
+    wr32(f->data + 8, p->free_head);
+    f->checked = false; /* not a b-tree page any more */
+    p->free_head = f->no;
+    return 0;
+}
+
+int pager_count_free(Pager *p, uint32_t *n) {
+    *n = 0;
+    for (uint32_t no = p->free_head; no;) {
+        if (++*n >= p->page_count) return pager_fail(p, "corrupt database: cycle in the free list");
+        Frame *f = get_free(p, no, &no);
+        if (!f) return -1;
+        pager_unpin(f);
+    }
+    return 0;
 }
 
 void pager_unpin(Frame *f) { f->pins--; }
@@ -236,6 +287,7 @@ void pager_end_stmt(Pager *p) {
         f->undo = NULL;
     }
     p->stmt_count = p->page_count;
+    p->stmt_free = p->free_head;
 }
 
 void pager_undo_stmt(Pager *p) {
@@ -244,6 +296,7 @@ void pager_undo_stmt(Pager *p) {
             memcpy(f->data, f->undo, PAGE_SIZE);
             free(f->undo);
             f->undo = NULL;
+            f->checked = false; /* the page may have changed its role */
         } else { /* new, or unchanged on disk */
             Frame **l = &p->buckets[f->no % PAGER_BUCKETS];
             while (*l != f) l = &(*l)->hnext;
@@ -251,6 +304,7 @@ void pager_undo_stmt(Pager *p) {
         }
     }
     p->page_count = p->stmt_count;
+    p->free_head = p->stmt_free;
 }
 
 /* Adds every changed page to the log, marking the last one as the commit. */
@@ -265,11 +319,13 @@ int pager_commit(Pager *p) {
     if (p->broken) return refuse(p);
     pager_end_stmt(p);
     uint8_t h[PAGE_SIZE] = {0};
-    const uint8_t *header = p->page_count != p->committed_count ? h : NULL;
+    bool changed = p->page_count != p->committed_count || p->free_head != p->committed_free;
+    const uint8_t *header = changed ? h : NULL;
     memcpy(h, MAGIC, sizeof MAGIC);
     wr32(h + 8, PAGE_SIZE);
     wr32(h + 12, p->page_count);
     wr32(h + 16, p->catalog_root);
+    wr32(h + 20, p->free_head);
     size_t changes = header != NULL;
     for (int b = 0; b < PAGER_BUCKETS; b++)
         for (Frame *f = p->buckets[b]; f; f = f->hnext) changes += f->dirty;
@@ -300,6 +356,7 @@ int pager_commit(Pager *p) {
             }
     if (header && write_page(p, 0, header) != 0) p->broken = true;
     p->committed_count = p->page_count;
+    p->committed_free = p->free_head;
     while (p->nframes > p->cache_limit && evict_one(p)) {}
     if (!p->broken && p->wal.size > WAL_LIMIT) pager_checkpoint(p);
     return 0;
@@ -326,4 +383,5 @@ void pager_rollback(Pager *p) {
         }
     p->touched = NULL;
     p->page_count = p->stmt_count = p->committed_count;
+    p->free_head = p->stmt_free = p->committed_free;
 }

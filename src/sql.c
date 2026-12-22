@@ -4,6 +4,8 @@
  *            | INSERT INTO name VALUES row {',' row}
  *            | [EXPLAIN] SELECT ('*' | COUNT '(' '*' ')' | name {',' name})
  *              FROM name [WHERE or] [LIMIT int]
+ *            | [EXPLAIN] DELETE FROM name [WHERE or]
+ *            | [EXPLAIN] UPDATE name SET name '=' operand {',' ...} [WHERE or]
  *            | (BEGIN | COMMIT | ROLLBACK) [TRANSACTION]
  *   or      := and {OR and}
  *   and     := not {AND not}
@@ -371,6 +373,29 @@ static void parse_select(Parser *p, Stmt *st) {
     }
 }
 
+static void parse_delete(Parser *p, Stmt *st) {
+    st->kind = S_DELETE;
+    expect_kw(p, "from", "FROM");
+    st->table = expect_name(p, "a table name");
+    if (accept_kw(p, "where")) st->where = parse_or(p);
+}
+
+static void parse_update(Parser *p, Stmt *st) {
+    st->kind = S_UPDATE;
+    st->table = expect_name(p, "a table name");
+    expect_kw(p, "set", "SET");
+    do {
+        const char *name = expect_name(p, "a column name");
+        for (int i = 0; i < st->nsel; i++)
+            if (!strcmp(st->sel[i], name)) fail(p, "column '%s' is set twice", name);
+        if (st->nsel == MAX_COLS) fail(p, "too many columns, the limit is %d", MAX_COLS);
+        expect(p, TK_EQ, "'='");
+        st->sel[st->nsel] = name;
+        st->set[st->nsel++] = parse_operand(p);
+    } while (accept(p, TK_COMMA));
+    if (accept_kw(p, "where")) st->where = parse_or(p);
+}
+
 int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen) {
     Parser p = {.a = a, .pos = *sql, .err = err, .errlen = errlen};
     if (setjmp(p.fail)) return -1;
@@ -388,7 +413,9 @@ int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen) {
     } else {
         out->explain = accept_kw(&p, "explain");
         if (accept_kw(&p, "select")) parse_select(&p, out);
-        else unexpected(&p, out->explain ? "SELECT" : "a statement");
+        else if (accept_kw(&p, "delete")) parse_delete(&p, out);
+        else if (accept_kw(&p, "update")) parse_update(&p, out);
+        else unexpected(&p, out->explain ? "SELECT, UPDATE or DELETE" : "a statement");
     }
     /* Do not advance past ';': the next statement is not ours to lex yet. */
     if (p.tok != TK_SEMI && p.tok != TK_END) unexpected(&p, "';'");
