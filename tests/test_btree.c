@@ -110,10 +110,93 @@ static void run(const char *name, int step) {
     printf("ok  btree %s: %d rows, depth %d, %u pages\n", name, N, st.depth, st.leaves + st.interiors);
 }
 
+/* Every page is either in the tree, free, or the file header. */
+static TreeStats account(Pager *p, uint32_t root) {
+    TreeStats st;
+    uint32_t unused;
+    CHECK(bt_check(p, root, &st) == BT_OK);
+    CHECK(pager_count_free(p, &unused) == 0);
+    CHECK(1 + st.leaves + st.interiors + unused == p->page_count);
+    return st;
+}
+
+/* Grows and shrinks a tree at random, then empties it in the given order. */
+static void churn(const char *name, int order) {
+    enum { M = 30000 };
+    static bool there[M];
+    memset(there, 0, sizeof there);
+    remove(path);
+    Pager p;
+    bool created;
+    uint8_t buf[MAX_PAYLOAD];
+    CHECK(pager_open(&p, path, 8, &created) == 0 && created);
+    CHECK(bt_create(&p, &p.catalog_root) == BT_OK);
+    uint32_t root = p.catalog_root, n = 0;
+    int depth = 0;
+    for (int i = 0; i < 120000; i++) {
+        int k = (int)(rnd() % M);
+        bool grow = rnd() % 10 < (i / 30000 % 2 ? 2u : 8u);
+        if (grow) {
+            CHECK(bt_insert(&p, root, k, buf, payload(k, buf)) == (there[k] ? BT_DUP : BT_OK));
+            n += !there[k];
+            there[k] = true;
+        } else {
+            CHECK(bt_delete(&p, root, k) == (there[k] ? BT_OK : BT_MISSING));
+            n -= there[k];
+            there[k] = false;
+        }
+        if (i % 500 == 0) {
+            TreeStats st = account(&p, root);
+            CHECK(st.rows == n);
+            if (st.depth > depth) depth = st.depth;
+            CHECK(pager_commit(&p) == 0);
+        }
+    }
+    CHECK(depth >= 3);
+    static int64_t left[M];
+    int m = 0;
+    for (int k = 0; k < M; k++) if (there[k]) left[m++] = k;
+    verify(&p, root, left, m);
+    if (order < 0) for (int i = 0; i < m / 2; i++) {
+        int64_t t = left[i];
+        left[i] = left[m - 1 - i];
+        left[m - 1 - i] = t;
+    }
+    if (order == 0) for (int i = m - 1; i > 0; i--) {
+        int j = (int)(rnd() % (uint32_t)(i + 1));
+        int64_t t = left[i];
+        left[i] = left[j];
+        left[j] = t;
+    }
+    for (int i = 0; i < m; i++) {
+        CHECK(bt_delete(&p, root, left[i]) == BT_OK);
+        if (i % 200 == 0) CHECK(account(&p, root).rows == (uint64_t)(m - 1 - i));
+    }
+    TreeStats st = account(&p, root);
+    CHECK(st.rows == 0 && st.leaves == 1 && st.interiors == 0);
+
+    /* Free pages are used again before the file grows. */
+    uint32_t pages = p.page_count;
+    CHECK(pager_commit(&p) == 0);
+    for (int k = 0; k < m / 2; k++) CHECK(bt_insert(&p, root, k, buf, payload(k, buf)) == BT_OK);
+    account(&p, root);
+    CHECK(p.page_count == pages);
+    CHECK(pager_commit(&p) == 0);
+    pager_close(&p);
+    CHECK(pager_open(&p, path, 8, &created) == 0);
+    account(&p, p.catalog_root);
+    pager_close(&p);
+    remove(path);
+    printf("ok  btree delete %s: %d rows, depth %d, %u pages\n", name, m, depth, pages);
+}
+
 int main(int argc, char **argv) {
     path = argc > 1 ? argv[1] : "test_btree.db";
     run("ascending", 1);
     run("descending", -1);
     run("shuffled", 0);
+    churn("ascending", 1);
+    churn("descending", -1);
+    churn("shuffled", 0);
     return 0;
 }

@@ -1,0 +1,9 @@
+error: duplicate primary key 7 in table 'm'
+error: duplicate primary key 2 in table 'm'
+error: column 'n' is INT, got TEXT
+error: column 'n' is INT, got TEXT
+error: no column 'nope' in table 't'
+error: column 'n' is set twice
+error: syntax error: expected '=' near '1'
+error: syntax error: expected FROM near 't'
+error: no column 'nope' in table 't'

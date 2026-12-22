@@ -40,17 +40,6 @@ static void print_schema(const Table *t) {
     printf(");\n");
 }
 
-static int check_all(Db *db) {
-    TreeStats st;
-    if (bt_check(&db->pager, db->pager.catalog_root, &st) != 0) return report(db);
-    for (int i = 0; i < db->ntables; i++) {
-        if (bt_check(&db->pager, db->tables[i].root, &st) != 0) return report(db);
-        printf("%s: ok, %llu rows, depth %d, %u leaf + %u interior pages\n", db->tables[i].name,
-               (unsigned long long)st.rows, st.depth, st.leaves, st.interiors);
-    }
-    return 0;
-}
-
 /* Runs a dot command; returns 1 on error. */
 static int meta(Db *db, char *line, bool *quit) {
     char *cmd = strtok(line, " \t\r\n"), *arg = strtok(NULL, " \t\r\n");
@@ -61,7 +50,7 @@ static int meta(Db *db, char *line, bool *quit) {
     } else if (!strcmp(cmd, ".schema")) {
         for (int i = 0; i < db->ntables; i++) print_schema(&db->tables[i]);
     } else if (!strcmp(cmd, ".check")) {
-        return check_all(db);
+        if (db_check(db, stdout) != 0) return report(db);
     } else if (!strcmp(cmd, ".btree") && arg) {
         for (char *c = arg; *c; c++) *c = (char)tolower((unsigned char)*c);
         const Table *t = db_table(db, arg);
@@ -78,7 +67,7 @@ static int meta(Db *db, char *line, bool *quit) {
         puts(".tables        list tables\n"
              ".schema        show CREATE statements\n"
              ".btree TABLE   show the pages of a table's B+tree\n"
-             ".check         verify every B+tree\n"
+             ".check         verify every page of the database\n"
              ".stats         page cache counters\n"
              ".exit          leave");
     } else {

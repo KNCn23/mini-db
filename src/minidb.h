@@ -74,6 +74,7 @@ typedef struct {
     File *file;
     Wal wal;
     uint32_t page_count, stmt_count, committed_count; /* now, before the statement, on disk */
+    uint32_t free_head, stmt_free, committed_free;    /* first unused page, 0 = none; same */
     uint32_t catalog_root;
     Frame *buckets[PAGER_BUCKETS];
     Frame *touched;     /* pages changed by the current statement */
@@ -88,7 +89,9 @@ typedef struct {
 int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created);
 void pager_close(Pager *p);
 Frame *pager_get(Pager *p, uint32_t no);    /* pinned; NULL on error */
-Frame *pager_alloc(Pager *p);               /* pinned, zeroed, dirty */
+Frame *pager_alloc(Pager *p);               /* pinned, zeroed, dirty; reuses free pages */
+int pager_free(Pager *p, Frame *f);         /* still pinned afterwards */
+int pager_count_free(Pager *p, uint32_t *n);
 void pager_unpin(Frame *f);
 int pager_touch(Pager *p, Frame *f);        /* call before changing a page */
 void pager_end_stmt(Pager *p);              /* keeps the statement's changes */
@@ -120,10 +123,12 @@ typedef struct {
     int depth;
 } TreeStats;
 
-enum { BT_OK = 0, BT_ERR = -1, BT_DUP = 1 };
+enum { BT_OK = 0, BT_ERR = -1, BT_DUP = 1, BT_MISSING = 2 };
 
 int bt_create(Pager *p, uint32_t *root);
 int bt_insert(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t len);
+int bt_delete(Pager *p, uint32_t root, int64_t key);
+int bt_update(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t len);
 int bt_last_key(Pager *p, uint32_t root, int64_t *key, bool *empty);
 int bt_seek(Cursor *c, Pager *p, uint32_t root, int64_t key); /* first entry >= key */
 static inline bool bt_valid(const Cursor *c) { return c->f != NULL; }
@@ -165,7 +170,9 @@ typedef struct Row {
     Value v[MAX_COLS];
 } Row;
 
-typedef enum { S_CREATE, S_INSERT, S_SELECT, S_BEGIN, S_COMMIT, S_ROLLBACK } StmtKind;
+typedef enum {
+    S_CREATE, S_INSERT, S_SELECT, S_DELETE, S_UPDATE, S_BEGIN, S_COMMIT, S_ROLLBACK
+} StmtKind;
 
 typedef struct {
     StmtKind kind;
@@ -174,7 +181,8 @@ typedef struct {
     int ncols, pk;                  /* pk = -1: hidden rowid */
     Row *rows;                      /* INSERT */
     bool explain, star, count;      /* SELECT */
-    const char *sel[MAX_COLS];
+    const char *sel[MAX_COLS];      /* columns to SELECT or to SET */
+    Expr *set[MAX_COLS];            /* UPDATE: a column or a literal each */
     int nsel;
     Expr *where;
     int64_t limit;                  /* -1: none */
@@ -213,6 +221,7 @@ typedef void (*RowFn)(void *ctx, const Value *v, int n);
 int db_open(Db *db, const char *path, size_t cache_limit); /* on failure read db_error, no close */
 void db_close(Db *db);
 int db_exec(Db *db, const char *sql, RowFn fn, void *ctx); /* stops at the first error */
+int db_check(Db *db, FILE *out); /* verifies everything; reports to out unless NULL */
 const char *db_error(const Db *db);
 const Table *db_table(const Db *db, const char *name);
 

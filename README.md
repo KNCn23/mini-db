@@ -1,6 +1,6 @@
 # mini-db
 
-A small SQL database written from scratch in ~2,200 lines of dependency-free C11: an
+A small SQL database written from scratch in ~2,600 lines of dependency-free C11: an
 on-disk **B+tree**, a **write-ahead log** with crash recovery, a hand-written SQL parser and an executor that turns primary-key
 conditions into index range scans.
 
@@ -32,7 +32,9 @@ SQL text ──▶ lexer + parser ──▶ executor ──▶ B+tree ──▶ 
   database and empties it.
 - **B+tree** - 64-bit integer keys and variable-length rows in slotted pages, leaves linked for
   range scans. A root never moves when it splits, so the catalog never has to be updated.
-  Appending in key order leaves full pages behind instead of half-empty ones.
+  Appending in key order leaves full pages behind instead of half-empty ones. After a delete, a
+  page less than a quarter full is merged or evened out with a neighbour. Emptied pages go to a
+  free list and are used again before the file grows.
 - **Catalog** - the list of tables is itself a B+tree in the same file.
 - **Executor** - `id > 10 AND 20 >= id` becomes one seek plus a walk along the leaves; any other
   condition is a full scan. `EXPLAIN` shows which one you get.
@@ -54,12 +56,15 @@ interior 2: 3 children, 1% full
 ```sql
 CREATE TABLE name (col INT|TEXT [PRIMARY KEY], ...);
 INSERT INTO name VALUES (...), (...);
-[EXPLAIN] SELECT *|cols|COUNT(*) FROM name [WHERE condition] [LIMIT n];
+SELECT *|cols|COUNT(*) FROM name [WHERE condition] [LIMIT n];
+UPDATE name SET col = value|other_col, ... [WHERE condition];
+DELETE FROM name [WHERE condition];
 BEGIN; ... COMMIT;      -- or ROLLBACK;
 ```
 
-Conditions combine `= <> != < <= > >=` with `AND`, `OR`, `NOT` and parentheses. The primary key
-must be an `INT`; a table without one keeps insertion order. Rows come back in key order.
+`EXPLAIN` works in front of `SELECT`, `UPDATE` and `DELETE`. Conditions combine `= <> != < <= > >=` with `AND`, `OR`, `NOT` and parentheses. The primary key
+must be an `INT`; a table without one keeps insertion order. Rows come back in key order. An `UPDATE` may change primary keys, and the
+result never depends on the order in which rows are processed.
 
 Without `BEGIN` every statement is its own transaction and waits for the disk; grouping them makes
 loading data much faster. `CREATE TABLE` can be rolled back too. A transaction still open when the
@@ -76,11 +81,12 @@ make fuzz       # randomised tests, needs Python 3
 ```
 
 - **B+tree tests** compare 20,000 rows per insertion order with a model, using a cache of only
-  8 pages so that eviction happens constantly.
+  8 pages so that eviction happens constantly. Trees also grow and shrink at random until they
+  are empty, and every page must be accounted for: in a tree or in the free list.
 - **Crash tests** swap the file layer for a simulated disk on which every unsynced 512-byte
   sector may or may not survive a power cut. They cut the power or fail a single operation at
-  random moments, also during creation and recovery, then check that every committed transaction
-  is there and that none is there halfway.
+  random moments, also during creation and recovery, then compare the whole table with a model:
+  every committed transaction is there, and none is there halfway.
 - **`fuzz.py sqlite`** runs random statements and transactions in both mini-db and SQLite and compares every row.
 - **`fuzz.py corrupt`** flips bytes in database files and checks that mini-db never crashes.
 - **`fuzz.py kill`** kills the real process while it is writing and checks what is left.
@@ -90,14 +96,14 @@ make fuzz       # randomised tests, needs Python 3
 - One process at a time: the file is locked while it is open.
 - The pages changed by a transaction stay in memory until it ends.
 - After a crash, keep `FILE` and `FILE-wal` together until the database has been opened again.
-- No `UPDATE`, `DELETE`, `NULL`, `JOIN`, `ORDER BY` or secondary indexes.
+- No `NULL`, `JOIN`, `ORDER BY`, `DROP TABLE`, arithmetic or secondary indexes.
+- The file never shrinks; space from deleted rows is used again.
 - A row holds at most 1,000 bytes and 32 columns.
 
 ## Roadmap
 
-1. `DELETE` and `UPDATE` with page merging
-2. Secondary indexes
-3. A WebAssembly build that shows the B+tree splitting live in the browser
+1. Secondary indexes
+2. A WebAssembly build that shows the B+tree splitting live in the browser
 
 ## License
 
