@@ -14,6 +14,6 @@ error: syntax error: expected a comparison operator near ';'
 error: syntax error: expected a non-negative integer near '-1'
 error: syntax error: expected ';' near 'garbage'
 error: syntax error: unexpected character '!'
-error: syntax error: expected CREATE, INSERT, SELECT or EXPLAIN near 'DROP'
+error: syntax error: expected a statement near 'DROP'
 error: unknown command '.nope', try .help
 error: syntax error: unterminated string

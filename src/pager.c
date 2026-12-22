@@ -2,8 +2,12 @@
  *
  * Page 0 is the file header; every other page belongs to a B+tree. Dirty pages
  * are never evicted ("no-steal"), so nothing reaches the disk before commit and
- * a failed statement is undone by simply forgetting its dirty frames. A commit
- * goes through the write-ahead log (wal.c) first.
+ * a rollback simply forgets the dirty frames. A commit goes through the
+ * write-ahead log (wal.c) first.
+ *
+ * A statement that fails inside a transaction must not take the earlier ones with
+ * it, so the first time it touches a page that is dirty already, the page is
+ * copied.
  */
 #include "minidb.h"
 
@@ -40,6 +44,7 @@ static int write_page(Pager *p, uint32_t no, const uint8_t *buf) {
 static void drop(Pager *p, Frame **link) {
     Frame *f = *link;
     *link = f->hnext;
+    free(f->undo);
     free(f);
     p->nframes--;
 }
@@ -105,7 +110,7 @@ int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created) {
     }
     if (size == 0) { /* new, or its creation never finished: a log would be stale */
         *created = true;
-        p->page_count = 1;
+        p->page_count = p->stmt_count = 1;
         file_remove(p->wal.path);
         if (file_sync_dir(path) != 0) {
             pager_fail(p, "cannot create '%s'", path);
@@ -125,7 +130,7 @@ int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created) {
         pager_fail(p, "'%s' is not a mini-db file", path);
         goto fail;
     }
-    p->page_count = p->committed_count = rd32(h + 12);
+    p->page_count = p->stmt_count = p->committed_count = rd32(h + 12);
     p->catalog_root = rd32(h + 16);
     if (rd32(h + 8) != PAGE_SIZE || p->catalog_root == 0 || p->catalog_root >= p->page_count) {
         pager_fail(p, "'%s' has a corrupt header", path);
@@ -195,11 +200,58 @@ Frame *pager_alloc(Pager *p) {
     Frame *f = new_frame(p, p->page_count);
     if (!f) return NULL;
     p->page_count++;
-    f->dirty = f->checked = true;
+    f->checked = true;
+    pager_touch(p, f); /* cannot fail: a clean page needs no copy */
     return f;
 }
 
 void pager_unpin(Frame *f) { f->pins--; }
+
+int pager_touch(Pager *p, Frame *f) {
+    if (f->touched) return 0;
+    if (f->dirty) {
+        f->undo = malloc(PAGE_SIZE);
+        if (!f->undo) return pager_fail(p, "out of memory");
+        memcpy(f->undo, f->data, PAGE_SIZE);
+    }
+    f->dirty = f->touched = true;
+    f->tnext = p->touched;
+    p->touched = f;
+    return 0;
+}
+
+/* Takes the next page off the list of touched ones; NULL when it is empty. */
+static Frame *next_touched(Pager *p) {
+    Frame *f = p->touched;
+    if (f) {
+        p->touched = f->tnext;
+        f->touched = false;
+    }
+    return f;
+}
+
+void pager_end_stmt(Pager *p) {
+    for (Frame *f; (f = next_touched(p));) {
+        free(f->undo);
+        f->undo = NULL;
+    }
+    p->stmt_count = p->page_count;
+}
+
+void pager_undo_stmt(Pager *p) {
+    for (Frame *f; (f = next_touched(p));) {
+        if (f->undo) {
+            memcpy(f->data, f->undo, PAGE_SIZE);
+            free(f->undo);
+            f->undo = NULL;
+        } else { /* new, or unchanged on disk */
+            Frame **l = &p->buckets[f->no % PAGER_BUCKETS];
+            while (*l != f) l = &(*l)->hnext;
+            drop(p, l);
+        }
+    }
+    p->page_count = p->stmt_count;
+}
 
 /* Adds every changed page to the log, marking the last one as the commit. */
 static int log_changes(Pager *p, const uint8_t *header, size_t left) {
@@ -211,6 +263,7 @@ static int log_changes(Pager *p, const uint8_t *header, size_t left) {
 
 int pager_commit(Pager *p) {
     if (p->broken) return refuse(p);
+    pager_end_stmt(p);
     uint8_t h[PAGE_SIZE] = {0};
     const uint8_t *header = p->page_count != p->committed_count ? h : NULL;
     memcpy(h, MAGIC, sizeof MAGIC);
@@ -225,7 +278,7 @@ int pager_commit(Pager *p) {
     int64_t old_size = p->wal.size;
     uint64_t old_sum = p->wal.sum;
     if (log_changes(p, header, changes) != 0) {
-        /* For example a full disk. Cut the log back and only this statement fails. */
+        /* For example a full disk. Cut the log back and only this commit fails. */
         char why[sizeof p->err];
         memcpy(why, p->err, sizeof why);
         if (wal_truncate(p, old_size, old_sum) != 0) p->broken = true;
@@ -237,7 +290,7 @@ int pager_commit(Pager *p) {
         return -1;
     }
 
-    /* The statement is durable now. If anything below fails, the log still has
+    /* The transaction is durable now. If anything below fails, the log still has
      * it: report success, and let reopening repair the database file. */
     for (int b = 0; b < PAGER_BUCKETS; b++)
         for (Frame *f = p->buckets[b]; f; f = f->hnext)
@@ -271,5 +324,6 @@ void pager_rollback(Pager *p) {
             if ((*l)->dirty) drop(p, l);
             else l = &(*l)->hnext;
         }
-    p->page_count = p->committed_count;
+    p->touched = NULL;
+    p->page_count = p->stmt_count = p->committed_count;
 }

@@ -108,9 +108,9 @@ typedef struct {
 static int add_cell(Pager *p, Frame *f, int pos, const uint8_t *c, int size, Split *sp) {
     uint8_t *d = f->data;
     int type = d[0], n = ncells(d);
+    if (pager_touch(p, f) != 0) return BT_ERR;
     if (free_space(d) >= size + 2) {
         put_cell(d, pos, c, size);
-        f->dirty = true;
         return BT_OK;
     }
 
@@ -152,7 +152,6 @@ static int add_cell(Pager *p, Frame *f, int pos, const uint8_t *c, int size, Spl
     for (int i = 0; i < cut; i++) put_cell(d, i, cells[i], sizes[i]);
     for (int i = from; i < total; i++) put_cell(rf->data, i - from, cells[i], sizes[i]);
 
-    f->dirty = true;
     sp->happened = true;
     sp->right = rf->no;
     pager_unpin(rf);
@@ -174,6 +173,7 @@ static int insert_into(Pager *p, uint32_t no, int64_t key, const uint8_t *c, int
         Split below = {0};
         uint32_t child = child_at(d, pos);
         rc = insert_into(p, child, key, c, size, depth + 1, &below);
+        if (rc == BT_OK && below.happened) rc = pager_touch(p, f);
         if (rc == BT_OK && below.happened) {
             /* The old pointer now leads to the right half; the left half gets a new cell. */
             uint8_t nc[INTERIOR_CELL];
@@ -181,7 +181,6 @@ static int insert_into(Pager *p, uint32_t no, int64_t key, const uint8_t *c, int
             wr64(nc + 4, below.sep);
             if (pos == ncells(d)) wr32(d + 8, below.right);
             else wr32(d + rd16(d + PAGE_HDR + 2 * pos), below.right);
-            f->dirty = true;
             rc = add_cell(p, f, pos, nc, INTERIOR_CELL, sp);
         }
     }
@@ -203,7 +202,7 @@ int bt_insert(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t 
 
     Frame *rf = get(p, root);
     if (!rf) return BT_ERR;
-    Frame *lf = pager_alloc(p);
+    Frame *lf = pager_touch(p, rf) == 0 ? pager_alloc(p) : NULL;
     if (!lf) {
         pager_unpin(rf);
         return BT_ERR;
@@ -214,7 +213,6 @@ int bt_insert(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t 
     wr64(nc + 4, sp.sep);
     init_page(rf->data, INTERIOR, sp.right);
     put_cell(rf->data, 0, nc, INTERIOR_CELL);
-    rf->dirty = true;
     pager_unpin(lf);
     pager_unpin(rf);
     return BT_OK;
