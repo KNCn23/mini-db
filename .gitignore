@@ -1,6 +1,8 @@
 minidb
 test_btree
 test_crash
+test_small
+web/minidb.wasm
 fuzz-failure.*
 *.db
 *.db-wal

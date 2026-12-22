@@ -14,9 +14,26 @@ test_btree: tests/test_btree.c src/file.c $(LIB) src/minidb.h
 test_crash: tests/test_crash.c tests/fake_file.c tests/fake_file.h $(LIB) src/minidb.h
 	$(CC) $(CFLAGS) -DWAL_LIMIT=60000 -o $@ tests/test_crash.c tests/fake_file.c $(LIB)
 
-.PHONY: test fuzz clean
-test: $(BIN) test_btree test_crash
+# The page size of the browser demo: many small pages and deep trees.
+SMALL := -DPAGE_SIZE=256 -DMAX_PAYLOAD=49
+test_small: tests/test_btree.c src/file.c $(LIB) src/minidb.h
+	$(CC) $(CFLAGS) $(SMALL) -o $@ tests/test_btree.c src/file.c $(LIB)
+
+# Browser demo; needs Zig as a WebAssembly compiler: pip install ziglang==0.17.1
+ZIGCC ?= python3 -m ziglang cc
+EXPORTS := demo_alloc demo_start demo_statement_end demo_run demo_state demo_power_cut
+web: web/minidb.wasm
+web/minidb.wasm: web/wasm.c web/mem_file.c $(LIB) src/minidb.h
+	$(ZIGCC) -target wasm32-wasi -mexec-model=reactor -Os -std=c11 -Wall -Wextra $(SMALL) -DWAL_LIMIT=13000 \
+		-o $@ web/wasm.c web/mem_file.c $(LIB) $(foreach f,$(EXPORTS),-Wl,--export=$(f))
+
+test_web: web/minidb.wasm
+	node web/test.mjs
+
+.PHONY: test fuzz web test_web clean
+test: $(BIN) test_btree test_small test_crash
 	./test_btree
+	./test_small
 	./test_crash
 	./tests/run_tests.sh
 
@@ -26,4 +43,4 @@ fuzz: $(BIN)
 	python3 tests/fuzz.py ./$(BIN) kill 30
 
 clean:
-	rm -f $(BIN) test_btree test_crash test_btree.db test_btree.db-wal
+	rm -f $(BIN) test_btree test_small test_crash test_btree.db test_btree.db-wal web/minidb.wasm

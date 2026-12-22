@@ -1,5 +1,8 @@
 # mini-db
 
+**[Try it in your browser](https://kncn23.github.io/mini-db/)**: insert rows, watch the B+tree split and merge, then cut the
+power.
+
 A small SQL database written from scratch in ~2,600 lines of dependency-free C11: an
 on-disk **B+tree**, a **write-ahead log** with crash recovery, a hand-written SQL parser and an executor that turns primary-key
 conditions into index range scans.
@@ -78,6 +81,7 @@ Shell commands: `.tables` `.schema` `.btree TABLE` `.check` `.stats` `.help` `.e
 make            # any C11 compiler, no dependencies
 make test       # B+tree, crash and golden-file SQL tests
 make fuzz       # randomised tests, needs Python 3
+make web        # browser demo in web/, needs Zig: pip install ziglang==0.17.1
 ```
 
 - **B+tree tests** compare 20,000 rows per insertion order with a model, using a cache of only
@@ -87,9 +91,21 @@ make fuzz       # randomised tests, needs Python 3
   sector may or may not survive a power cut. They cut the power or fail a single operation at
   random moments, also during creation and recovery, then compare the whole table with a model:
   every committed transaction is there, and none is there halfway.
+- The B+tree tests also run with 256-byte pages, which gives trees of five levels.
 - **`fuzz.py sqlite`** runs random statements and transactions in both mini-db and SQLite and compares every row.
 - **`fuzz.py corrupt`** flips bytes in database files and checks that mini-db never crashes.
 - **`fuzz.py kill`** kills the real process while it is writing and checks what is left.
+
+## Browser demo
+
+`web/` compiles the same C code to WebAssembly (about 55 KB) and draws what the pager and the
+B+tree report. Only the file layer is different: it keeps every file twice, as written and as
+synced, and *Cut the power* throws away the first. Pages are 256 bytes there to make splits
+visible.
+
+```bash
+make web && python3 -m http.server --directory web
+```
 
 ## Limits
 
@@ -103,7 +119,7 @@ make fuzz       # randomised tests, needs Python 3
 ## Roadmap
 
 1. Secondary indexes
-2. A WebAssembly build that shows the B+tree splitting live in the browser
+2. `ORDER BY` and arithmetic
 
 ## License
 

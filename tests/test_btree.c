@@ -27,7 +27,7 @@ static uint32_t rnd(void) {
 /* The payload is derived from the key, so any mix-up is noticed. */
 static size_t payload(int64_t key, uint8_t *out) {
     uint32_t h = (uint32_t)((uint64_t)key * 2654435761u >> 7);
-    size_t len = h % 10 == 0 ? h % (MAX_PAYLOAD + 1) : h % 60;
+    size_t len = h % 10 == 0 ? h % (MAX_PAYLOAD + 1) : h % (MAX_PAYLOAD < 60 ? MAX_PAYLOAD : 60);
     for (size_t i = 0; i < len; i++) out[i] = (uint8_t)(h + i);
     return len;
 }
@@ -82,7 +82,7 @@ static void run(const char *name, int step) {
 
     /* Rolled back work leaves no trace, even when it splits pages. */
     uint32_t pages = p.page_count;
-    for (int i = 0; i < 2000; i++) CHECK(bt_insert(&p, root, sorted[i] + 1, buf, 500) == BT_OK);
+    for (int i = 0; i < 2000; i++) CHECK(bt_insert(&p, root, sorted[i] + 1, buf, MAX_PAYLOAD / 2) == BT_OK);
     CHECK(p.page_count > pages);
     pager_rollback(&p);
     CHECK(p.page_count == pages);
