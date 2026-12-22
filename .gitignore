@@ -1,0 +1,7 @@
+minidb
+test_btree
+fuzz-failure.*
+*.db
+*.exe
+*.pdb
+*.o

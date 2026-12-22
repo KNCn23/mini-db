@@ -1,0 +1,18 @@
+1|Ada|36
+2|O'Neil; -- not a comment|-5
+3|Deniz|31
+36|Ada
+-5|O'Neil; -- not a comment
+31|Deniz
+3
+1|Ada|36
+b
+a
+
+ç
+users
+log
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
+CREATE TABLE log (msg TEXT);
+users: ok, 3 rows, depth 1, 1 leaf + 0 interior pages
+log: ok, 4 rows, depth 1, 1 leaf + 0 interior pages

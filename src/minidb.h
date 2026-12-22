@@ -1,0 +1,177 @@
+/* mini-db: a small SQL database on a disk-backed B+tree. */
+#ifndef MINIDB_H
+#define MINIDB_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define PAGE_SIZE 4096
+#define PAGE_HDR 12       /* b-tree page header size */
+#define MAX_PAYLOAD 1000  /* keeps at least four cells per leaf, so a split always fits */
+#define MAX_COLS 32
+#define MAX_NAME 63
+#define DEFAULT_CACHE 256 /* pages */
+
+/* ---- on-disk integers are little-endian regardless of the host ---- */
+
+static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static inline uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static inline int64_t rd64(const uint8_t *p) {
+    return (int64_t)((uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32);
+}
+static inline void wr16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static inline void wr32(uint8_t *p, uint32_t v) { wr16(p, v); wr16(p + 2, v >> 16); }
+static inline void wr64(uint8_t *p, int64_t v) {
+    wr32(p, (uint32_t)(uint64_t)v);
+    wr32(p + 4, (uint32_t)((uint64_t)v >> 32));
+}
+
+/* ---- pager.c: page cache over one file ---- */
+
+typedef struct Frame {
+    uint32_t no;
+    int pins;           /* a pinned frame is never evicted */
+    bool dirty;         /* changed by the current statement */
+    bool checked;       /* b-tree layout validated since it was read from disk */
+    uint64_t used;      /* LRU clock */
+    struct Frame *hnext;
+    uint8_t data[PAGE_SIZE];
+} Frame;
+
+#define PAGER_BUCKETS 1024
+
+typedef struct {
+    FILE *file;
+    uint32_t page_count, committed_count;
+    uint32_t catalog_root;
+    Frame *buckets[PAGER_BUCKETS];
+    size_t nframes, cache_limit;
+    uint64_t clock;
+    uint64_t reads, writes;
+    bool broken;        /* a commit failed half way; refuse further work */
+    char err[256];
+} Pager;
+
+int pager_open(Pager *p, const char *path, size_t cache_limit, bool *created);
+void pager_close(Pager *p);
+Frame *pager_get(Pager *p, uint32_t no);    /* pinned; NULL on error */
+Frame *pager_alloc(Pager *p);               /* pinned, zeroed, dirty */
+void pager_unpin(Frame *f);
+int pager_commit(Pager *p);
+void pager_rollback(Pager *p);
+int pager_fail(Pager *p, const char *fmt, ...); /* records the message, returns -1 */
+
+/* ---- btree.c: B+tree, int64 key -> up to MAX_PAYLOAD bytes ---- */
+
+typedef struct {
+    Pager *p;
+    Frame *f;           /* current leaf, pinned; NULL at the end */
+    int idx;
+} Cursor;
+
+typedef struct {
+    uint64_t rows;
+    uint32_t leaves, interiors;
+    int depth;
+} TreeStats;
+
+enum { BT_OK = 0, BT_ERR = -1, BT_DUP = 1 };
+
+int bt_create(Pager *p, uint32_t *root);
+int bt_insert(Pager *p, uint32_t root, int64_t key, const uint8_t *data, size_t len);
+int bt_last_key(Pager *p, uint32_t root, int64_t *key, bool *empty);
+int bt_seek(Cursor *c, Pager *p, uint32_t root, int64_t key); /* first entry >= key */
+static inline bool bt_valid(const Cursor *c) { return c->f != NULL; }
+void bt_entry(const Cursor *c, int64_t *key, const uint8_t **data, size_t *len);
+int bt_next(Cursor *c);
+void bt_close(Cursor *c);
+int bt_check(Pager *p, uint32_t root, TreeStats *st);
+int bt_dump(Pager *p, uint32_t root, FILE *out);
+
+/* ---- sql.c: text -> statement ---- */
+
+typedef enum { T_INT = 1, T_TEXT = 2 } Type;
+
+typedef struct {
+    Type type;
+    int64_t i;
+    const char *s;      /* not NUL-terminated */
+    size_t len;
+} Value;
+
+typedef enum { E_LIT, E_COL, E_EQ, E_NE, E_LT, E_LE, E_GT, E_GE, E_AND, E_OR, E_NOT } ExprOp;
+
+typedef struct Expr {
+    ExprOp op;
+    struct Expr *l, *r;
+    Value lit;
+    const char *name;   /* E_COL */
+    int col;            /* E_COL, filled in by the executor */
+} Expr;
+
+typedef struct {
+    char name[MAX_NAME + 1];
+    Type type;
+} Column;
+
+typedef struct Row {
+    struct Row *next;
+    int n;
+    Value v[MAX_COLS];
+} Row;
+
+typedef enum { S_CREATE, S_INSERT, S_SELECT } StmtKind;
+
+typedef struct {
+    StmtKind kind;
+    const char *table;
+    Column cols[MAX_COLS];          /* CREATE */
+    int ncols, pk;                  /* pk = -1: hidden rowid */
+    Row *rows;                      /* INSERT */
+    bool explain, star, count;      /* SELECT */
+    const char *sel[MAX_COLS];
+    int nsel;
+    Expr *where;
+    int64_t limit;                  /* -1: none */
+} Stmt;
+
+typedef struct ArenaBlock ArenaBlock;
+typedef struct { ArenaBlock *head; } Arena;
+void *arena_alloc(Arena *a, size_t n);  /* zeroed; aborts when out of memory */
+void arena_free(Arena *a);
+
+/* Parses one statement and moves *sql past its ';'.
+ * Returns 1 (parsed), 0 (nothing but blanks left) or -1 (error in err). */
+int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen);
+
+/* Position after the first ';' outside quotes and comments, or NULL. */
+const char *sql_stmt_end(const char *s);
+
+/* ---- exec.c: catalog and execution ---- */
+
+typedef struct {
+    char name[MAX_NAME + 1];
+    uint32_t root;
+    int ncols, pk;
+    Column cols[MAX_COLS];
+} Table;
+
+typedef struct {
+    Pager pager;
+    Table *tables;
+    int ntables;
+} Db;
+
+typedef void (*RowFn)(void *ctx, const Value *v, int n);
+
+int db_open(Db *db, const char *path, size_t cache_limit); /* on failure read db_error, no close */
+void db_close(Db *db);
+int db_exec(Db *db, const char *sql, RowFn fn, void *ctx); /* stops at the first error */
+const char *db_error(const Db *db);
+const Table *db_table(const Db *db, const char *name);
+
+#endif

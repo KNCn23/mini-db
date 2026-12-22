@@ -1,0 +1,19 @@
+error: table 't' already exists
+error: duplicate column 'x'
+error: the primary key must be an INT column
+error: syntax error: expected a type (INT or TEXT) near 'FLOAT'
+error: duplicate primary key 1 in table 't'
+error: column 'id' is INT, got TEXT
+error: table 't' has 2 columns but 1 values were given
+error: integer out of range
+error: syntax error: malformed number near '12a'
+error: no such table 'nope'
+error: no column 'nope' in table 't'
+error: cannot compare TEXT with INT
+error: syntax error: expected a comparison operator near ';'
+error: syntax error: expected a non-negative integer near '-1'
+error: syntax error: expected ';' near 'garbage'
+error: syntax error: unexpected character '!'
+error: syntax error: expected CREATE, INSERT, SELECT or EXPLAIN near 'DROP'
+error: unknown command '.nope', try .help
+error: syntax error: unterminated string
