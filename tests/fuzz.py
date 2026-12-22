@@ -63,16 +63,20 @@ def statement(r):
 def sqlite_round(binary, r, tmp):
     create = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INT, s TEXT)"
     path = os.path.join(tmp, "a.db")
-    reference = sqlite3.connect(":memory:")
+    reference = sqlite3.connect(":memory:", isolation_level=None)
     reference.execute(create)
     script, first = [], True
     if os.path.exists(path):
         os.remove(path)
     for _ in range(3):  # reopen the file between batches
-        batch, want, errors = ([create] if first else []), [], 0
+        batch, want, errors, in_txn = ([create] if first else []), [], 0, False
         first = False
         for _ in range(120):
-            sql = statement(r)
+            if r.random() < 0.12:
+                sql = r.choice(["COMMIT", "COMMIT", "ROLLBACK"]) if in_txn else "BEGIN"
+                in_txn = not in_txn
+            else:
+                sql = statement(r)
             batch.append(sql)
             try:
                 # mini-db always returns rows in key order; tell SQLite to do the same
@@ -88,14 +92,17 @@ def sqlite_round(binary, r, tmp):
         res = run(binary, path, ";\n".join(batch) + ";\n.check\n")
         got = res.stdout.decode().splitlines()
         count = reference.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+        if in_txn:  # mini-db rolls back when it exits
+            reference.execute("ROLLBACK")
         ok = (got[:-1] == want and got[-1].startswith(f"t: ok, {count} rows")
-              and res.stderr.count(b"error:") == errors == res.stderr.count(b"duplicate primary key"))
+              and res.stderr.count(b"error:") == errors == res.stderr.count(b"duplicate primary key")
+              and in_txn == (b"rolled back the open transaction" in res.stderr))
         if not ok:
             with open("fuzz-failure.sql", "w", encoding="utf-8") as f:
                 f.write(";\n".join(script) + ";\n")
             sys.exit(f"MISMATCH (exit {res.returncode}), statements saved to fuzz-failure.sql\n"
                      + res.stderr.decode()[-500:])
-    return count
+    return reference.execute("SELECT COUNT(*) FROM t").fetchone()[0]
 
 
 def corrupt_round(binary, r, tmp, clean):

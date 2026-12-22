@@ -4,6 +4,7 @@
  *            | INSERT INTO name VALUES row {',' row}
  *            | [EXPLAIN] SELECT ('*' | COUNT '(' '*' ')' | name {',' name})
  *              FROM name [WHERE or] [LIMIT int]
+ *            | (BEGIN | COMMIT | ROLLBACK) [TRANSACTION]
  *   or      := and {OR and}
  *   and     := not {AND not}
  *   not     := NOT not | '(' or ')' | operand cmp operand
@@ -380,10 +381,14 @@ int sql_parse(Arena *a, const char **sql, Stmt *out, char *err, size_t errlen) {
 
     if (accept_kw(&p, "create")) parse_create(&p, out);
     else if (accept_kw(&p, "insert")) parse_insert(&p, out);
-    else {
+    else if (is_kw(&p, "begin") || is_kw(&p, "commit") || is_kw(&p, "rollback")) {
+        out->kind = p.name[0] == 'b' ? S_BEGIN : p.name[0] == 'c' ? S_COMMIT : S_ROLLBACK;
+        next(&p);
+        accept_kw(&p, "transaction");
+    } else {
         out->explain = accept_kw(&p, "explain");
         if (accept_kw(&p, "select")) parse_select(&p, out);
-        else unexpected(&p, out->explain ? "SELECT" : "CREATE, INSERT, SELECT or EXPLAIN");
+        else unexpected(&p, out->explain ? "SELECT" : "a statement");
     }
     /* Do not advance past ';': the next statement is not ours to lex yet. */
     if (p.tok != TK_SEMI && p.tok != TK_END) unexpected(&p, "';'");

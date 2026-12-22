@@ -94,6 +94,7 @@ int db_open(Db *db, const char *path, size_t cache_limit) {
         rc = pager_commit(&db->pager);
         if (rc == 0) rc = pager_checkpoint(&db->pager);
     }
+    db->committed_tables = db->ntables;
     if (rc != 0) db_close(db);
     return rc;
 }
@@ -344,7 +345,6 @@ static int run_create(Db *db, const Stmt *st) {
     }
     if (len > MAX_PAYLOAD) return pager_fail(p, "table definition is too large");
     if (bt_insert(p, p->catalog_root, db->ntables + 1, buf, len) != 0) return -1;
-    if (pager_commit(p) != 0) return -1;
     db->ntables++;
     return 0;
 }
@@ -356,7 +356,47 @@ static int run(Db *db, Stmt *st, RowFn fn, void *ctx) {
     if (st->kind == S_SELECT) return run_select(db, t, st, fn, ctx);
     for (const Row *r = st->rows; r; r = r->next)
         if (insert_row(db, t, r) != 0) return -1;
-    return pager_commit(&db->pager);
+    return 0;
+}
+
+static void rollback(Db *db) {
+    pager_rollback(&db->pager);
+    db->ntables = db->committed_tables;
+    db->in_txn = false;
+}
+
+static int commit(Db *db) {
+    if (pager_commit(&db->pager) != 0) {
+        rollback(db);
+        return -1;
+    }
+    db->committed_tables = db->ntables;
+    db->in_txn = false;
+    return 0;
+}
+
+/* Outside BEGIN ... COMMIT every statement is a transaction of its own. A failing
+ * statement leaves nothing behind, but does not end the transaction around it. */
+static int run_in_txn(Db *db, Stmt *st, RowFn fn, void *ctx) {
+    switch (st->kind) {
+    case S_BEGIN:
+        if (db->in_txn) return pager_fail(&db->pager, "a transaction is already open");
+        db->in_txn = true;
+        return 0;
+    case S_COMMIT:
+    case S_ROLLBACK:
+        if (!db->in_txn) return pager_fail(&db->pager, "no transaction is open");
+        if (st->kind == S_COMMIT) return commit(db);
+        rollback(db);
+        return 0;
+    default: break;
+    }
+    if (run(db, st, fn, ctx) != 0) {
+        pager_undo_stmt(&db->pager);
+        return -1;
+    }
+    pager_end_stmt(&db->pager);
+    return db->in_txn ? 0 : commit(db);
 }
 
 int db_exec(Db *db, const char *sql, RowFn fn, void *ctx) {
@@ -364,10 +404,7 @@ int db_exec(Db *db, const char *sql, RowFn fn, void *ctx) {
         Arena a = {0};
         Stmt st;
         int rc = sql_parse(&a, &sql, &st, db->pager.err, sizeof db->pager.err);
-        if (rc == 1 && run(db, &st, fn, ctx) != 0) {
-            pager_rollback(&db->pager); /* a statement happens completely or not at all */
-            rc = -1;
-        }
+        if (rc == 1 && run_in_txn(db, &st, fn, ctx) != 0) rc = -1;
         arena_free(&a);
         if (rc <= 0) return rc;
     }

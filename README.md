@@ -1,6 +1,6 @@
 # mini-db
 
-A small SQL database written from scratch in ~2,000 lines of dependency-free C11: an
+A small SQL database written from scratch in ~2,200 lines of dependency-free C11: an
 on-disk **B+tree**, a **write-ahead log** with crash recovery, a hand-written SQL parser and an executor that turns primary-key
 conditions into index range scans.
 
@@ -22,10 +22,12 @@ SQL text ──▶ lexer + parser ──▶ executor ──▶ B+tree ──▶ 
 ```
 
 - **Pager** - an LRU cache of 4 KiB pages. Dirty pages are never evicted, so nothing reaches the
-  file before a statement succeeds. A failed statement is undone by forgetting its dirty pages:
-  in `INSERT INTO t VALUES (7), (8), (7)` either all rows arrive or none.
-- **Write-ahead log** - a statement's pages go to `FILE-wal` and are synced there before the
-  database file is touched. After a crash, opening the database replays every complete statement
+  file before a commit, and `ROLLBACK` just forgets them. A page that a transaction changes
+  again is copied first, so a failing statement can be undone on its own: in
+  `INSERT INTO t VALUES (7), (8), (7)` either all rows arrive or none, and the transaction around
+  it goes on.
+- **Write-ahead log** - a transaction's pages go to `FILE-wal` and are synced there before the
+  database file is touched. After a crash, opening the database replays every complete transaction
   from the log; checksums show where it ends. Once the log reaches 4 MiB a checkpoint syncs the
   database and empties it.
 - **B+tree** - 64-bit integer keys and variable-length rows in slotted pages, leaves linked for
@@ -53,10 +55,15 @@ interior 2: 3 children, 1% full
 CREATE TABLE name (col INT|TEXT [PRIMARY KEY], ...);
 INSERT INTO name VALUES (...), (...);
 [EXPLAIN] SELECT *|cols|COUNT(*) FROM name [WHERE condition] [LIMIT n];
+BEGIN; ... COMMIT;      -- or ROLLBACK;
 ```
 
 Conditions combine `= <> != < <= > >=` with `AND`, `OR`, `NOT` and parentheses. The primary key
 must be an `INT`; a table without one keeps insertion order. Rows come back in key order.
+
+Without `BEGIN` every statement is its own transaction and waits for the disk; grouping them makes
+loading data much faster. `CREATE TABLE` can be rolled back too. A transaction still open when the
+shell exits is rolled back. If `COMMIT` itself fails, so is the whole transaction.
 
 Shell commands: `.tables` `.schema` `.btree TABLE` `.check` `.stats` `.help` `.exit`
 
@@ -72,27 +79,25 @@ make fuzz       # randomised tests, needs Python 3
   8 pages so that eviction happens constantly.
 - **Crash tests** swap the file layer for a simulated disk on which every unsynced 512-byte
   sector may or may not survive a power cut. They cut the power or fail a single operation at
-  random moments, also during creation and recovery, then check that every successful statement
-  is there and that no statement is there halfway.
-- **`fuzz.py sqlite`** runs random statements in both mini-db and SQLite and compares every row.
+  random moments, also during creation and recovery, then check that every committed transaction
+  is there and that none is there halfway.
+- **`fuzz.py sqlite`** runs random statements and transactions in both mini-db and SQLite and compares every row.
 - **`fuzz.py corrupt`** flips bytes in database files and checks that mini-db never crashes.
 - **`fuzz.py kill`** kills the real process while it is writing and checks what is left.
 
 ## Limits
 
 - One process at a time: the file is locked while it is open.
-- Every statement is its own transaction and waits for the disk, so load data with many rows per
-  `INSERT`.
+- The pages changed by a transaction stay in memory until it ends.
 - After a crash, keep `FILE` and `FILE-wal` together until the database has been opened again.
 - No `UPDATE`, `DELETE`, `NULL`, `JOIN`, `ORDER BY` or secondary indexes.
 - A row holds at most 1,000 bytes and 32 columns.
 
 ## Roadmap
 
-1. `BEGIN` / `COMMIT` / `ROLLBACK`
-2. `DELETE` and `UPDATE` with page merging
-3. Secondary indexes
-4. A WebAssembly build that shows the B+tree splitting live in the browser
+1. `DELETE` and `UPDATE` with page merging
+2. Secondary indexes
+3. A WebAssembly build that shows the B+tree splitting live in the browser
 
 ## License
 

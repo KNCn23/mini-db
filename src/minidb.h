@@ -59,10 +59,12 @@ typedef struct {
 typedef struct Frame {
     uint32_t no;
     int pins;           /* a pinned frame is never evicted */
-    bool dirty;         /* changed by the current statement */
+    bool dirty;         /* changed since the last commit */
+    bool touched;       /* changed by the current statement */
+    uint8_t *undo;      /* page before this statement, if it was dirty already */
     bool checked;       /* b-tree layout validated since it was read from disk */
     uint64_t used;      /* LRU clock */
-    struct Frame *hnext;
+    struct Frame *hnext, *tnext;
     uint8_t data[PAGE_SIZE];
 } Frame;
 
@@ -71,13 +73,14 @@ typedef struct Frame {
 typedef struct {
     File *file;
     Wal wal;
-    uint32_t page_count, committed_count;
+    uint32_t page_count, stmt_count, committed_count; /* now, before the statement, on disk */
     uint32_t catalog_root;
     Frame *buckets[PAGER_BUCKETS];
+    Frame *touched;     /* pages changed by the current statement */
     size_t nframes, cache_limit;
     uint64_t clock;
     uint64_t reads, writes;
-    uint32_t recovered; /* statements restored from the log on opening */
+    uint32_t recovered; /* transactions restored from the log on opening */
     bool broken;        /* a write failed half way; only reopening helps */
     char err[256];
 } Pager;
@@ -87,9 +90,12 @@ void pager_close(Pager *p);
 Frame *pager_get(Pager *p, uint32_t no);    /* pinned; NULL on error */
 Frame *pager_alloc(Pager *p);               /* pinned, zeroed, dirty */
 void pager_unpin(Frame *f);
+int pager_touch(Pager *p, Frame *f);        /* call before changing a page */
+void pager_end_stmt(Pager *p);              /* keeps the statement's changes */
+void pager_undo_stmt(Pager *p);             /* forgets them, but not earlier ones */
 int pager_commit(Pager *p);                 /* 0: durable */
 int pager_checkpoint(Pager *p);
-void pager_rollback(Pager *p);
+void pager_rollback(Pager *p);              /* back to the last commit */
 int pager_fail(Pager *p, const char *fmt, ...); /* records the message, returns -1 */
 
 /* ---- wal.c: write-ahead log ---- */
@@ -159,7 +165,7 @@ typedef struct Row {
     Value v[MAX_COLS];
 } Row;
 
-typedef enum { S_CREATE, S_INSERT, S_SELECT } StmtKind;
+typedef enum { S_CREATE, S_INSERT, S_SELECT, S_BEGIN, S_COMMIT, S_ROLLBACK } StmtKind;
 
 typedef struct {
     StmtKind kind;
@@ -198,7 +204,8 @@ typedef struct {
 typedef struct {
     Pager pager;
     Table *tables;
-    int ntables;
+    int ntables, committed_tables;
+    bool in_txn;        /* between BEGIN and COMMIT or ROLLBACK */
 } Db;
 
 typedef void (*RowFn)(void *ctx, const Value *v, int n);

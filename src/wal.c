@@ -3,7 +3,7 @@
  *   header  magic (8 bytes) | page size u32 | zero u32
  *   frame   page number u32 | commit u32 | checksum u64 | page image
  *
- * "commit" is non-zero in the last frame of a statement. The checksum runs over
+ * "commit" is non-zero in the last frame of a transaction. The checksum runs over
  * everything before it in the log, so the first damaged or missing frame ends
  * the usable part.
  *

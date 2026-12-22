@@ -144,7 +144,7 @@ static int shell(Db *db) {
     if (tty) puts("mini-db - .help for commands, .exit to leave");
     for (;;) {
         if (tty) {
-            fputs(b.len ? "   ...> " : "minidb> ", stdout);
+            fputs(b.len ? "   ...> " : db->in_txn ? "minidb*> " : "minidb> ", stdout);
             fflush(stdout);
         }
         if (!fgets(chunk, sizeof chunk, stdin)) break;
@@ -169,8 +169,9 @@ int main(int argc, char **argv) {
     Db db;
     if (db_open(&db, argv[1], DEFAULT_CACHE) != 0) return report(&db);
     if (db.pager.recovered)
-        fprintf(stderr, "note: recovered %u statements after a crash\n", db.pager.recovered);
+        fprintf(stderr, "note: recovered %u transactions after a crash\n", db.pager.recovered);
     int failed = argc == 3 ? (db_exec(&db, argv[2], print_row, stdout) != 0 ? report(&db) : 0) : shell(&db);
+    if (db.in_txn) fprintf(stderr, "note: rolled back the open transaction\n");
     db_close(&db);
     return failed;
 }

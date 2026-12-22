@@ -1,0 +1,8 @@
+error: duplicate primary key 1 in table 't'
+error: no such table 'u'
+error: table 'u' already exists
+error: no transaction is open
+error: no transaction is open
+error: a transaction is already open
+error: syntax error: expected SELECT near 'COMMIT'
+note: rolled back the open transaction
